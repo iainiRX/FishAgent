@@ -71,3 +71,15 @@ VS5A 回滚边界：先关闭 `/api/v1/conversations/{id}/events` 实时订阅�
 - Verify：检查 `credential_refs` 与 `credential_values` 的 1:1 外键、`UNIQUE (account_id, kind, purpose)`、status/version/checksum 约束；通过真实 PostgreSQL 创建/列表/轮换/禁用/启用/撤销复读验证 ciphertext 不等于明文，API 响应不含 `apiKey`。
 - Rollback：先停止 `/api/v1/credentials` 新写入并保留旧 CredentialRef、密文和审计；确认没有依赖 018 表的应用版本后，再按 contract → switch → verify 逆序回退。不得直接删除历史审计、旧密文或账号绑定凭证；轮换失败必须保留旧密文引用。
 - 当前证据边界：`node apps/api/scripts/credential-store-smoke.mjs` 覆盖 MemoryStore 行为；`node apps/api/scripts/credential-store-postgres-smoke.mjs` 已在临时 PostgreSQL 上覆盖 migration `001`–`018`、ciphertext/key_version/checksum 复读与 API 脱敏。发布级 rollback、已有 volume 回退、旧 `auth.account_credentials` 双读单写兼容和恢复演练仍需单独证据。
+
+## 078 账号级代理配置迁移纪律
+
+- Apply：确认 `001_auth_accounts.sql` 已应用后按序执行 `078_account_proxy_settings.sql`；SQL 幂等，不修改既有 `accounts.accounts` 数据，老账号无记录时默认等价于 `direct`。
+- Verify：验证 `accounts.account_proxy_configs` 的 `account_id` 外键、`mode='proxy'` 必填协议/主机/端口约束、`password_ciphertext` 密文落库不等于明文，以及账号硬删除 `purgeAccountRows` 自动清理该表。
+- Rollback：先停止 `/api/v1/accounts/:id/proxy` 写入并将应用回退至不读取该表的版本，保留表结构和审计记录；确认无引用后再按 contract → switch → verify 处理。
+
+## 079 账号级托管 Tailscale Exit Node 迁移纪律
+
+- Apply：在 `078_account_proxy_settings.sql` 之后执行 `079_account_proxy_tailscale_exit_node.sql`；幂等扩展 `accounts.account_proxy_configs` 的 `mode` 约束以支持 `tailscale_exit_node`，并增加 `exit_node_ip`、`exit_node_name` 列与部分索引。
+- Verify：验证 `mode='tailscale_exit_node'` 必填 `exit_node_ip`，且原有 `direct` 与 `proxy` 行保持完全兼容。
+- Rollback：将 `tailscale_exit_node` 账号切回 `direct` 或 `proxy` 后再回退应用版本；保留新增列不做破坏性删除。

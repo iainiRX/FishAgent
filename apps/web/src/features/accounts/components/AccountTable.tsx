@@ -3,7 +3,7 @@ import { accountStatusDescription, autoReplyLabel } from '../presentation';
 import type { AccountVM } from '../types';
 import { VerificationAccountActions } from '../../verification/VerificationProvider';
 
-export function AccountTable({ accounts, activeAccountId, page, total, totalPages, onPageChange, onReauthorize, onSwitch, onDelete }: {
+export function AccountTable({ accounts, activeAccountId, page, total, totalPages, onPageChange, onReauthorize, onSwitch, onDelete, onConfigureProxy }: {
   accounts: AccountVM[];
   activeAccountId?: string;
   page: number;
@@ -13,6 +13,7 @@ export function AccountTable({ accounts, activeAccountId, page, total, totalPage
   onReauthorize: (account: AccountVM) => void;
   onSwitch: (account: AccountVM) => void;
   onDelete: (account: AccountVM) => void;
+  onConfigureProxy?: (account: AccountVM) => void;
 }) {
   const pageItems = getPageItems(page, totalPages);
   return <div className="accounts-domain-table-region">
@@ -42,12 +43,32 @@ export function AccountTable({ accounts, activeAccountId, page, total, totalPage
               </span>
             </div>
             <span role="cell" className="accounts-domain-health"><AccountStatusBadge status={account.status} riskCode={account.riskCode} /><small>{accountStatusDescription(account)}</small></span>
-            <span role="cell"><AccountConnectionBadge status={account.connection.status} /></span>
+            <span role="cell" className="accounts-domain-connection">
+              <AccountConnectionBadge status={account.connection.status} />
+              {(account.proxy?.mode === 'proxy' || account.proxy?.mode === 'tailscale_exit_node') && (
+                <span
+                  className={`badge ${account.proxy.status === 'error' ? 'badge-danger' : 'badge-info'}`}
+                  data-testid="account-proxy-badge"
+                  title={account.proxy.mode === 'tailscale_exit_node'
+                    ? (account.proxy.exitNodeName ? `Tailscale · ${account.proxy.exitNodeName} (${account.proxy.exitNodeIp ?? ''})` : `Tailscale · ${account.proxy.exitNodeIp ?? ''}`)
+                    : (account.proxy.host && account.proxy.port ? `${account.proxy.protocol ?? 'socks5h'}://${account.proxy.host}:${account.proxy.port}` : undefined)}
+                >
+                  {account.proxy.status === 'error'
+                    ? '代理异常'
+                    : account.proxy.lastExitIp
+                      ? `代理 · ${account.proxy.lastExitIp}`
+                      : account.proxy.mode === 'tailscale_exit_node' && account.proxy.exitNodeName
+                        ? `Tailscale · ${account.proxy.exitNodeName}`
+                        : '已配代理'}
+                </span>
+              )}
+            </span>
             <span role="cell"><span className={account.aiEnabled ? 'accounts-domain-enabled' : 'accounts-domain-muted'}>{autoReplyLabel(account.aiEnabled)}</span></span>
             <span role="cell" className="accounts-domain-updated">{formatUpdatedAt(account.updatedAt)}</span>
             <span role="cell" className="accounts-domain-row-actions">
               {account.status === 'verification_required' && <VerificationAccountActions accountId={account.id} />}
               <button className={account.id === activeAccountId ? 'btn primary' : 'btn ghost'} type="button" data-testid="account-switch" onClick={() => onSwitch(account)} disabled={account.id === activeAccountId || account.status === 'disabled'}>{account.id === activeAccountId ? '当前' : '切换'}</button>
+              <button className={account.proxy?.status === 'error' ? 'btn warn' : 'btn ghost'} type="button" data-testid="account-proxy" onClick={() => onConfigureProxy?.(account)}>代理</button>
               <button className={['expired', 'pending'].includes(account.status) ? 'btn primary' : 'btn ghost'} type="button" onClick={() => onReauthorize(account)}>授权</button>
               <button className="btn danger" type="button" data-testid="account-delete" onClick={() => onDelete(account)}>删除</button>
             </span>

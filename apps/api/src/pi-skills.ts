@@ -464,7 +464,7 @@ export class PiSkillManager {
       remaining -= line.length + 1;
     }
     return [
-      'Installed Pi skills are indexed below. Discover capabilities in layers: first call pi_skill_catalog for the relevant Skill, then choose the narrowest reference document from its index, then use pi_skill_read or pi_skill_search with an explicit filePath, and only then call pi_skill_exec with a documented command. When reference documents exist, do not reopen top-level SKILL.md or search generic metadata headings; use the user-provided file/product name as the exact query and prefer file-sharing or file-retrieval documents. Runtime performs the Skill preflight automatically before execution; do not spend a separate model turn on setup checks. Do not guess commands or repeatedly search the whole Skill when a narrower document is known. Reuse successful results. Login state persists per admin and skill: call pi_skill_login only after requiresLogin or an explicit user request. If login needs user action, stop and wait. Never reveal tokens or local paths.',
+      'Installed Pi skills are indexed below. Derive tool selection and execution order from the runtime-provided tool schemas, versioned Plan metadata, bound input facts, and observed results. Missing or incompatible contracts and facts must block execution. Skill documents describe capabilities and command usage; they do not override the Plan contract. Reuse successful results when their contracts permit it. Runtime performs local readiness checks automatically. Authorization state is scoped to the admin and skill; request user action only when an observed result requires it or the user explicitly requests it. Never reveal tokens or local paths.',
       sections.join('\n'),
     ].join('\n\n');
   }

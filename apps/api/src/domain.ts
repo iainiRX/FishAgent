@@ -1,5 +1,33 @@
 import type { OutcomeReviewPolicy } from './auto-reply-outcome-review.js';
 import type { PreSendReviewPolicyInput } from './auto-reply-pre-send-review.js';
+import type { AccountProxyCheckStatus, AccountProxyMode, AccountProxyProtocol, AccountProxyRecord } from './account-proxy-policy.js';
+
+export interface UpsertAccountProxyInput {
+  adminId: string;
+  accountId: string;
+  mode: AccountProxyMode;
+  protocol?: AccountProxyProtocol;
+  host?: string;
+  port?: number;
+  username?: string;
+  passwordCiphertext?: string;
+  passwordFingerprint?: string;
+  exitNodeIp?: string;
+  exitNodeName?: string;
+  failClosed: boolean;
+  expectedConfigVersion?: number;
+}
+
+export interface RecordAccountProxyCheckInput {
+  adminId: string;
+  accountId: string;
+  status: AccountProxyCheckStatus;
+  exitIp?: string;
+  latencyMs?: number;
+  checkedAt: string;
+  errorCode?: string;
+  errorMessage?: string;
+}
 
 export type AdminStatus = 'active' | 'disabled';
 export type AccountStatus = 'pending' | 'connected' | 'degraded' | 'disconnected' | 'expired' | 'verification_required' | 'disabled';
@@ -16,6 +44,8 @@ export type CouponBindingStatus = 'active' | 'inactive';
 export type CouponReservationPurpose = 'delivery' | 'gift';
 export type CouponReservationStatus = 'reserved' | 'committed' | 'released' | 'expired' | 'quarantined';
 export type ConversationHandlingMode = 'ai' | 'human';
+export type ConversationTradeRole = 'seller' | 'buyer' | 'unknown';
+export type ConversationTradeRoleSource = 'item_detail' | 'own_product' | 'sold_order' | 'im_payload' | 'local_seed' | 'conflict' | 'unresolved';
 export type MessageDirection = 'inbound' | 'outbound';
 export type MessageSenderRole = 'buyer' | 'agent' | 'system';
 export type MessageBodyType = 'text' | 'image' | 'system';
@@ -131,6 +161,10 @@ export interface ProductRecord {
   xianyuUpdatedAt?: string;
   xianyuListRank?: number;
   sourcePayloadDigest?: string;
+  /** False keeps buyer messages for this product out of the auto-reply queue. Omitted means enabled. */
+  autoReplyEnabled?: boolean;
+  /** Server time recorded when this product's switch last transitioned to enabled. Clients cannot choose it. */
+  autoReplyEnabledAt?: string;
   createdAt: string;
   updatedAt: string;
   skuCount?: number;
@@ -179,6 +213,11 @@ export interface ProductSyncResult {
   items: ProductRecord[];
   hasMore: boolean;
   nextPageNumber?: number;
+}
+
+export interface ProductAutoReplyGate {
+  enabled: boolean;
+  enabledAt?: string;
 }
 
 export interface ProductUpsertResult {
@@ -566,6 +605,9 @@ export interface ProductPatch {
   defaultReplyTemplate?: string | null;
   knowledgeBase?: string | null;
   priceMinor?: number | null;
+  autoReplyEnabled?: boolean;
+  /** Null clears the product enable time. The API sets this; clients cannot choose it. */
+  autoReplyEnabledAt?: string | null;
 }
 
 export type InviteStatus = 'active' | 'disabled' | 'used' | 'expired' | 'deleted';
@@ -668,6 +710,11 @@ export interface ConversationRecord {
   itemRef?: string;
   itemTitle?: string;
   itemImageUrl?: string;
+  tradeRole: ConversationTradeRole;
+  tradeRoleSource?: ConversationTradeRoleSource;
+  tradeRoleItemRef?: string;
+  itemSellerRef?: string;
+  tradeRoleVerifiedAt?: string;
   unreadCount: number;
   lastMessagePreview?: string;
   lastMessageAt?: string;
@@ -1010,6 +1057,9 @@ export interface AutoReplyRunListItem extends AutoReplyRunRecord {
   legacyTransportStatus?: string;
   legacyHandoffReason?: string;
   buyerDisplayName?: string;
+  conversationTradeRole?: ConversationTradeRole;
+  conversationTradeRoleSource?: ConversationTradeRoleSource;
+  itemSellerRef?: string;
   productTitle?: string;
   inboundMessagePreview?: string;
 }
@@ -1545,6 +1595,7 @@ export interface Store {
   requeueExecutionOutbox(input: { scope: string; id: string; availableAt?: string }): Promise<AutoReplyOutboxRecord | undefined>;
   listProducts(adminId: string, query: ProductListQuery): Promise<ProductListResult>;
   getAutoReplyProduct(adminId: string, query: AutoReplyProductLookup): Promise<AutoReplyProductContext | undefined>;
+  findProductAutoReplyEnabled(adminId: string, accountId: string, itemRef: string): Promise<ProductAutoReplyGate>;
   listAutoReplyProducts(adminId: string, query: AutoReplyProductListQuery): Promise<AutoReplyProductListResult>;
   getProduct(adminId: string, productId: string): Promise<ProductRecord | undefined>;
   getProductAutomation(adminId: string, productId: string): Promise<ProductAutomationConfigRecord | undefined>;
@@ -1624,14 +1675,16 @@ export interface Store {
   getConversation(adminId: string, conversationId: string): Promise<ConversationRecord | undefined>;
   markConversationRead(adminId: string, conversationId: string): Promise<ConversationRecord | undefined>;
   findConversationByExternalRef(adminId: string, accountId: string, externalConversationRef: string): Promise<ConversationRecord | undefined>;
-  upsertExternalConversation(input: { adminId: string; accountId: string; externalConversationRef: string; buyerRef: string; buyerDisplayName?: string; buyerAvatarUrl?: string; itemRef?: string; itemTitle?: string; itemImageUrl?: string; unreadCount?: number; lastMessagePreview?: string; lastMessageAt?: string }): Promise<ConversationRecord>;
+  upsertExternalConversation(input: { adminId: string; accountId: string; externalConversationRef: string; buyerRef: string; buyerDisplayName?: string; buyerAvatarUrl?: string; itemRef?: string; itemTitle?: string; itemImageUrl?: string; tradeRole?: ConversationTradeRole; tradeRoleSource?: ConversationTradeRoleSource; tradeRoleItemRef?: string; itemSellerRef?: string; tradeRoleVerifiedAt?: string; unreadCount?: number; lastMessagePreview?: string; lastMessageAt?: string }): Promise<ConversationRecord>;
+  updateConversationTradeRole(input: { adminId: string; conversationId: string; tradeRole: ConversationTradeRole; tradeRoleSource?: ConversationTradeRoleSource; tradeRoleItemRef?: string; itemSellerRef?: string; tradeRoleVerifiedAt?: string }): Promise<ConversationRecord | undefined>;
   listMessages(adminId: string, conversationId: string, query: MessageListQuery): Promise<MessageListResult>;
+  getMessage(adminId: string, conversationId: string, messageId: string): Promise<MessageRecord | undefined>;
   listProductKnowledgeBaseMessages(adminId: string, productId: string): Promise<ProductKnowledgeBaseMessageRecord[]>;
   listAutoReplyMessages(adminId: string, conversationId: string, query: AutoReplyMessageListQuery): Promise<AutoReplyMessageListResult>;
   listConversationEvents(adminId: string, conversationId: string, afterCursor: number, limit: number): Promise<ConversationEventRecord[]>;
   findMessageByExternalRef(adminId: string, conversationId: string, externalMessageRef: string): Promise<MessageRecord | undefined>;
   reconcileExternalMessage(input: { adminId: string; conversationId: string; externalMessageRef: string; senderRole: MessageSenderRole; bodyType: MessageBodyType; source?: MessageRecord['source']; riskFlags?: string[]; traceId?: string }): Promise<{ message: MessageRecord; event?: ConversationEventRecord } | undefined>;
-  createConversation(input: { adminId: string; accountId: string; buyerRef: string; buyerDisplayName?: string; buyerAvatarUrl?: string; itemRef?: string; itemTitle?: string; itemImageUrl?: string; externalConversationRef?: string }): Promise<ConversationRecord>;
+  createConversation(input: { adminId: string; accountId: string; buyerRef: string; buyerDisplayName?: string; buyerAvatarUrl?: string; itemRef?: string; itemTitle?: string; itemImageUrl?: string; tradeRole?: ConversationTradeRole; tradeRoleSource?: ConversationTradeRoleSource; tradeRoleItemRef?: string; itemSellerRef?: string; tradeRoleVerifiedAt?: string; externalConversationRef?: string }): Promise<ConversationRecord>;
   createMessage(input: { adminId: string; conversationId: string; direction: MessageDirection; senderRole: MessageSenderRole; bodyType: MessageBodyType; bodyText?: string; bodyRef?: string; externalMessageRef?: string; externalMessageRefAliases?: string[]; source?: MessageRecord['source']; orderRef?: string; productRef?: string; riskFlags?: string[]; createdAt?: string; traceId?: string }): Promise<{ message: MessageRecord; event: ConversationEventRecord }>;
   createAutoReplyRun(input: { adminId: string; accountId: string; conversationId: string; inboundMessageId: string; intent: string; decision: AutoReplyDecision; status: AutoReplyRunStatus; riskFlags?: string[]; productId?: string; orderRefs?: string[]; inputDigest: string; contextDigest?: string; replyDigest?: string; senderOutcome?: AutoReplyRunRecord['senderOutcome']; outboundMessageId?: string; failureCode?: string }): Promise<AutoReplyRunRecord>;
   updateAutoReplyRun(id: string, patch: AutoReplyRunUpdate): Promise<AutoReplyRunRecord | undefined>;
@@ -1654,4 +1707,10 @@ export interface Store {
   reapExpiredInboundInbox(now?: string): Promise<number>;
   recordInboundQuarantine(input: { accountId: string; reasonCode: string; payloadDigest: string; payloadPreview?: string; payloadSize: number; receivedAt?: string }): Promise<InboundQuarantineRecord>;
   cleanupInboundQuarantine(input: { createdBefore: string; limit?: number }): Promise<number>;
+  getAccountProxy(adminId: string, accountId: string): Promise<AccountProxyRecord | undefined>;
+  listAccountProxies(adminId: string, accountIds: string[]): Promise<AccountProxyRecord[]>;
+  countSharedAccountProxyEndpoints(adminId: string, accountId: string, host: string, port: number): Promise<number>;
+  countSharedTailscaleExitNodes(adminId: string, accountId: string, exitNodeIp: string): Promise<number>;
+  upsertAccountProxy(input: UpsertAccountProxyInput): Promise<AccountProxyRecord>;
+  recordAccountProxyCheck(input: RecordAccountProxyCheckInput): Promise<AccountProxyRecord | undefined>;
 }

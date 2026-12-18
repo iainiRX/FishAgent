@@ -19,6 +19,7 @@ import { AutomationDrawer } from '../../product-automation/components/Automation
 import { BatchAutomationDialog } from '../../product-automation/components/BatchAutomationDialog';
 import type { ProductAutomationConfig } from '../../product-automation/types';
 import { Toast } from '../../../shared/ui/Toast';
+import { useErrorToast } from '../../../shared/ui/useErrorToast';
 import './products.css';
 import '../../coupons/components/coupons.css';
 import '../../product-automation/product-automation.css';
@@ -47,7 +48,9 @@ function AccountProductsPage({ api: providedApi, automationApi: providedAutomati
   const [automationNotice, setAutomationNotice] = useState<string | null>(null);
   const [automationErrorToast, setAutomationErrorToast] = useState<string | null>(null);
   const [syncToast, setSyncToast] = useState<string | null>(null);
+  const [autoReplyPendingId, setAutoReplyPendingId] = useState<string | undefined>();
   const [automationSummaries, setAutomationSummaries] = useState<Record<string, { label: string; detail: string; tone: 'ok' | 'warn' | 'muted' }>>({});
+  useErrorToast(controller.mutation.error?.message ?? null, `products-mutation-${accountId}`);
   const { setFilters } = controller;
   const automationController = useProductAutomationController({ api: automationApi, accountId: currentAccountId ?? undefined, productId: automationProductId });
 
@@ -77,7 +80,7 @@ function AccountProductsPage({ api: providedApi, automationApi: providedAutomati
     setSelectedProductIds([]);
   }, [scopedAccountId, setFilters]);
 
-  const products = controller.state.data?.items ?? [];
+  const products = useMemo(() => controller.state.data?.items ?? [], [controller.state.data?.items]);
   const pageData = controller.state.data;
   const contextMissing = !accountsLoading && !accountsError && !currentAccountId;
 
@@ -147,8 +150,7 @@ function AccountProductsPage({ api: providedApi, automationApi: providedAutomati
     <section className="page-stack products-domain" data-products-domain>
       <article className="card panel products-panel">
         <ProductToolbar currentAccount={currentAccount} contextLoading={accountsLoading} contextError={accountsError} contextMissing={contextMissing} filters={controller.filters} phase={controller.state.phase} syncing={controller.mutation.phase === 'saving'} selectedCount={selectedProductIds.length} onKeywordChange={controller.setKeyword} onStatusChange={(status) => controller.setFilters((previous) => ({ ...previous, status, page: 1 }))} onRefresh={controller.reload} onSync={() => { if (currentAccountId) void controller.syncFromXianyu(currentAccountId); }} onCreate={() => { if (!currentAccountId) return; openProductEditor({ mode: 'create' }); }} onChooseAccount={() => { window.history.pushState({}, '', buildAccountsReauthorizePath()); window.dispatchEvent(new PopStateEvent('popstate')); }} onBatchConfigure={openBatchAutomation} />
-        {controller.mutation.error && <div className="products-inline-error" role="alert">{controller.mutation.error.message}</div>}
-        {controller.state.phase === 'success' && pageData && <ProductTable products={products} page={pageData.page} totalPages={pageData.totalPages} total={pageData.total} sortBy={controller.filters.sortBy ?? 'xianyuOrder'} sortOrder={controller.filters.sortOrder ?? 'asc'} onSortChange={(sortBy, sortOrder) => controller.setFilters((previous) => ({ ...previous, sortBy, sortOrder, page: 1 }))} onPageChange={(page) => controller.setFilters((previous) => ({ ...previous, page }))} onOpen={openProduct} onOpenXianyuDetail={openXianyuDetail} onOpenKnowledgeBase={openKnowledgeBase} selectedIds={selectedProductIds} onToggleSelected={(productId) => setSelectedProductIds((previous) => previous.includes(productId) ? previous.filter((id) => id !== productId) : [...previous, productId])} onToggleAll={(checked) => setSelectedProductIds(checked ? products.map((product) => product.id) : [])} onOpenAutomation={(productId) => { setAutomationNotice(null); openAutomation(productId); }} automationSummary={(product) => automationSummaries[product.id] ?? { label: '读取中...', detail: '正在读取规则', tone: 'muted' }} />}
+        {controller.state.phase === 'success' && pageData && <ProductTable products={products} page={pageData.page} totalPages={pageData.totalPages} total={pageData.total} sortBy={controller.filters.sortBy ?? 'xianyuOrder'} sortOrder={controller.filters.sortOrder ?? 'asc'} onSortChange={(sortBy, sortOrder) => controller.setFilters((previous) => ({ ...previous, sortBy, sortOrder, page: 1 }))} onPageChange={(page) => controller.setFilters((previous) => ({ ...previous, page }))} onOpen={openProduct} onOpenXianyuDetail={openXianyuDetail} onOpenKnowledgeBase={openKnowledgeBase} selectedIds={selectedProductIds} onToggleSelected={(productId) => setSelectedProductIds((previous) => previous.includes(productId) ? previous.filter((id) => id !== productId) : [...previous, productId])} onToggleAll={(checked) => setSelectedProductIds(checked ? products.map((product) => product.id) : [])} onOpenAutomation={(productId) => { setAutomationNotice(null); openAutomation(productId); }} automationSummary={(product) => automationSummaries[product.id] ?? { label: '读取中...', detail: '正在读取规则', tone: 'muted' }} onToggleAutoReply={(product, enabled) => { setAutoReplyPendingId(product.id); void controller.setAutoReplyEnabled(product, enabled).finally(() => setAutoReplyPendingId((current) => current === product.id ? undefined : current)); }} autoReplyPendingId={autoReplyPendingId} />}
         <ProductListStateView phase={controller.state.phase} error={controller.state.error} onRetry={controller.reload} accountSelectionRequired={contextMissing} />
       </article>
       <ProductDetailPanel state={controller.detail} onClose={controller.closeProduct} onRetry={() => controller.detail.productId && controller.openProduct(controller.detail.productId)} onEdit={(product) => { controller.closeProduct(); openProductEditor({ mode: 'edit', product }); }} />

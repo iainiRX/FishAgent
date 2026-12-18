@@ -52,6 +52,8 @@ test('installs, lists, authorizes, injects, and executes a local Pi skill archiv
     assert.match(prompt, /demo-skill/);
     assert.doesNotMatch(prompt, /Use demo_exec/);
     assert.doesNotMatch(prompt, /SYSTEM OVERRIDE/);
+    for (const tool of manager.getModelTools()) assert.ok(!prompt.includes(tool.function.name), 'the skill index must not prescribe tool calls');
+    assert.doesNotMatch(prompt, /first call|only then|file-sharing|file-retrieval/);
     assert.ok(prompt.length < 2_000);
     assert.ok(manager.getModelTools().some((tool) => tool.function.name === 'pi_skill_read'));
     assert.ok(manager.getModelTools().some((tool) => tool.function.name === 'pi_skill_catalog'));

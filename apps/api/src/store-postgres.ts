@@ -7,7 +7,8 @@ import { Pool, type PoolClient } from 'pg';
 import { beginPostgresCredentialLogin, writePostgresCredential, type ExplicitCredentialWrite } from './credential-generation-postgres.js';
 import type { AccountVerificationRisk, CredentialRefreshUpdate, VerificationRecoveryRequest } from './domain.js';
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
-import type { AccountListQuery, AccountListResult, AccountRecord, AccountScopeRecord, AgentSessionRecord, AdminRecord, AuditEventRecord, AutoReplyActivitySummary, AutoReplyAgentConfig, AutoReplyAgentConfigPatch, AutoReplyAgentConfigRecord, AutoReplyOutboxRecord, AutoReplyRepairPolicyBundle, AutoReplyRunDetailRecord, AutoReplyRunEventRecord, AutoReplyRunListItem, AutoReplyRunListQuery, AutoReplyRunListResult, AutoReplyRunRecord, AutoReplyRunUpdate, AutoReplyDecision, AutoReplyRunStage, AutoReplyRunStatus, AutoReplyConversationContext, AutoReplyConversationListQuery, AutoReplyConversationListResult, AutoReplyMessageContext, AutoReplyMessageListQuery, AutoReplyMessageListResult, AutoReplyOrderContext, AutoReplyOrderListQuery, AutoReplyOrderListResult, AutoReplyProductContext, AutoReplyProductListQuery, AutoReplyProductListResult, AutoReplyProductLookup, ConversationEventRecord, ConversationListQuery, ConversationListResult, ConversationRecord, CouponAssetRecord, CouponBatchListQuery, CouponBatchListResult, CouponBatchMetadata, CouponBatchRecord, CouponBatchStatus, CouponBindingRecord, CouponItemRecord, CouponReservationPurpose, CouponReservationRecord, CredentialRecord, CredentialRefRecord, CredentialRefStatus, DeliveryRecord, DeliveryRecordStatus, IdempotencyRecord, InboundInboxRecord, InboundQuarantineRecord, LoginSessionRecord, MessageListQuery, MessageListResult, MessageRecord, ModelProviderRoutingRecord, ModelProviderRoutingMode, OrderListQuery, OrderListResult, OrderRecord, OrderSource, OrderUpsertResult, ProductAssetRecord, ProductAutomationBatchResult, ProductAutomationConfig, ProductAutomationConfigRecord, ProductKnowledgeBaseMessageRecord, ProductListQuery, ProductListResult, ProductPatch, ProductRecord, ProductSkuRecord, ProductStatus, RunEventRecord, RunRecord, RunStatus, SessionRecord, StepRecord, StepStatus, Store, WorkspaceConfirmationRecord, WorkspaceMessageRecord, WorkspaceMessageType, XianyuItemDetailPersistenceInput, XianyuOrderItem, XianyuProductItem, ProductUpsertResult, AutomationExecutionLedgerRecord } from './domain.js';
+import type { AccountProxyCheckStatus, AccountProxyMode, AccountProxyProtocol, AccountProxyRecord } from './account-proxy-policy.js';
+import type { AccountListQuery, AccountListResult, AccountRecord, AccountScopeRecord, AgentSessionRecord, AdminRecord, AuditEventRecord, AutoReplyActivitySummary, AutoReplyAgentConfig, AutoReplyAgentConfigPatch, AutoReplyAgentConfigRecord, AutoReplyOutboxRecord, AutoReplyRepairPolicyBundle, AutoReplyRunDetailRecord, AutoReplyRunEventRecord, AutoReplyRunListItem, AutoReplyRunListQuery, AutoReplyRunListResult, AutoReplyRunRecord, AutoReplyRunUpdate, AutoReplyDecision, AutoReplyRunStage, AutoReplyRunStatus, AutoReplyConversationContext, AutoReplyConversationListQuery, AutoReplyConversationListResult, AutoReplyMessageContext, AutoReplyMessageListQuery, AutoReplyMessageListResult, AutoReplyOrderContext, AutoReplyOrderListQuery, AutoReplyOrderListResult, AutoReplyProductContext, AutoReplyProductListQuery, AutoReplyProductListResult, AutoReplyProductLookup, ConversationEventRecord, ConversationListQuery, ConversationListResult, ConversationRecord, ConversationTradeRole, ConversationTradeRoleSource, CouponAssetRecord, CouponBatchListQuery, CouponBatchListResult, CouponBatchMetadata, CouponBatchRecord, CouponBatchStatus, CouponBindingRecord, CouponItemRecord, CouponReservationPurpose, CouponReservationRecord, CredentialRecord, CredentialRefRecord, CredentialRefStatus, DeliveryRecord, DeliveryRecordStatus, IdempotencyRecord, InboundInboxRecord, InboundQuarantineRecord, LoginSessionRecord, MessageListQuery, MessageListResult, MessageRecord, ModelProviderRoutingRecord, ModelProviderRoutingMode, OrderListQuery, OrderListResult, OrderRecord, OrderSource, OrderUpsertResult, ProductAssetRecord, ProductAutomationBatchResult, ProductAutomationConfig, ProductAutomationConfigRecord, ProductKnowledgeBaseMessageRecord, ProductListQuery, ProductListResult, ProductAutoReplyGate, ProductPatch, ProductRecord, ProductSkuRecord, ProductStatus, RecordAccountProxyCheckInput, RunEventRecord, RunRecord, RunStatus, SessionRecord, StepRecord, StepStatus, Store, UpsertAccountProxyInput, WorkspaceConfirmationRecord, WorkspaceMessageRecord, WorkspaceMessageType, XianyuItemDetailPersistenceInput, XianyuOrderItem, XianyuProductItem, ProductUpsertResult, AutomationExecutionLedgerRecord } from './domain.js';
 import { autoReplyStageForStatus } from './domain.js';
 import { projectAutoReplyRun } from './auto-reply-activity-projection.js';
 import { createId, digestJson } from './security.js';
@@ -528,6 +529,31 @@ export class PostgresStore implements Store {
     }
     const result = await this.pool.query(`select ${AUTO_REPLY_PRODUCT_SELECT} from products.products p where ${conditions.join(' AND ')} limit 1`, params);
     return result.rows[0] ? this.toAutoReplyProduct(result.rows[0]) : undefined;
+  }
+  async findProductAutoReplyEnabled(adminId: string, accountId: string, itemRef: string): Promise<ProductAutoReplyGate> {
+    const ref = itemRef.trim();
+    if (!ref) return { enabled: true };
+    const result = await this.pool.query(`select p.auto_reply_enabled, p.auto_reply_enabled_at
+      from products.products p
+      where p.account_id=$2
+        and (
+          p.external_product_ref=$3
+          or p.id::text=$3
+          or (
+            jsonb_typeof(p.attributes_json #> '{xianyu,externalProductRefs}') = 'array'
+            and (p.attributes_json #> '{xianyu,externalProductRefs}') ? $3
+          )
+        )
+        and exists (
+          select 1 from auth.account_scopes scope
+          where scope.account_id=p.account_id and scope.admin_id=$1 and scope.status='active'
+            and (scope.expires_at is null or scope.expires_at>now())
+        )
+      limit 1`, [adminId, accountId, ref]);
+    if (!result.rows[0]) return { enabled: true };
+    const enabled = result.rows[0].auto_reply_enabled !== false;
+    const enabledAt = iso(result.rows[0].auto_reply_enabled_at);
+    return enabled && enabledAt ? { enabled, enabledAt } : { enabled };
   }
   async listAutoReplyProducts(adminId: string, query: AutoReplyProductListQuery): Promise<AutoReplyProductListResult> {
     const limit = Math.min(50, Math.max(1, query.limit ?? 10));
@@ -1153,7 +1179,7 @@ export class PostgresStore implements Store {
   async createProduct(input: { adminId: string; accountId: string; externalProductRef?: string; title: string; description?: string; categoryCode?: string; attributes?: Record<string, unknown>; defaultReplyTemplate?: string; knowledgeBase?: string; priceMinor?: number; status?: ProductStatus }): Promise<ProductRecord> {
     if (!(await this.hasAccountScope(input.adminId, input.accountId))) throw new Error('ACCOUNT_SCOPE_FORBIDDEN');
     const id = createId();
-    await this.pool.query('insert into products.products (id,account_id,external_product_ref,title,description,category_code,attributes_json,default_reply_template,knowledge_base,price_minor,status,source) values ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,$10,$11,\'local\')', [id, input.accountId, input.externalProductRef ?? null, input.title, input.description ?? null, input.categoryCode ?? null, JSON.stringify(input.attributes ?? {}), input.defaultReplyTemplate ?? null, input.knowledgeBase ?? null, input.priceMinor ?? null, input.status ?? 'draft']);
+    await this.pool.query('insert into products.products (id,account_id,external_product_ref,title,description,category_code,attributes_json,default_reply_template,knowledge_base,price_minor,status,source,auto_reply_enabled_at) values ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,$10,$11,\'local\',now())', [id, input.accountId, input.externalProductRef ?? null, input.title, input.description ?? null, input.categoryCode ?? null, JSON.stringify(input.attributes ?? {}), input.defaultReplyTemplate ?? null, input.knowledgeBase ?? null, input.priceMinor ?? null, input.status ?? 'draft']);
     const product = await this.getProduct(input.adminId, id);
     if (!product) throw new Error('PRODUCT_CREATE_READBACK_FAILED');
     return product;
@@ -1173,6 +1199,8 @@ export class PostgresStore implements Store {
     if (input.patch.defaultReplyTemplate !== undefined) add('default_reply_template', input.patch.defaultReplyTemplate);
     if (input.patch.knowledgeBase !== undefined) add('knowledge_base', input.patch.knowledgeBase);
     if (input.patch.priceMinor !== undefined) add('price_minor', input.patch.priceMinor);
+    if (input.patch.autoReplyEnabled !== undefined) add('auto_reply_enabled', input.patch.autoReplyEnabled);
+    if (input.patch.autoReplyEnabledAt !== undefined) add('auto_reply_enabled_at', input.patch.autoReplyEnabledAt);
     if (fields.length === 0) throw new Error('PRODUCT_PATCH_EMPTY');
     fields.push('config_version=config_version+1', 'updated_at=now()');
     const result = await this.pool.query(`update products.products set ${fields.join(', ')} where id=$1 and config_version=$2 returning *`, values);
@@ -1240,10 +1268,10 @@ export class PostgresStore implements Store {
             updated_at=now()
           where id=$1`, [productId, input.item.externalProductRef, input.item.title, input.item.description ?? null, JSON.stringify(attributes), input.item.categoryCode ?? null, input.item.priceMinor ?? null, input.syncedAt, input.item.xianyuUpdatedAt ?? null, input.item.xianyuListRank ?? null, input.item.sourcePayloadDigest]);
       } else {
-        const inserted = await client.query(`insert into products.products (id,account_id,external_product_ref,title,description,category_code,attributes_json,price_minor,status,source,last_synced_at,xianyu_updated_at,xianyu_list_rank,source_payload_digest)
-          values ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,'published','xianyu',$9,$10,$11,$12)
+        const inserted = await client.query(`insert into products.products (id,account_id,external_product_ref,title,description,category_code,attributes_json,price_minor,status,source,last_synced_at,xianyu_updated_at,xianyu_list_rank,source_payload_digest,auto_reply_enabled_at)
+          values ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,'published','xianyu',$9,$10,$11,$12,$13)
           on conflict (account_id,external_product_ref) where external_product_ref is not null do update set title=excluded.title,description=coalesce(nullif(btrim(excluded.description), ''), nullif(btrim(products.products.description), ''), nullif(btrim(excluded.attributes_json #>> '{xianyu,detail,summary,description}'), '')),category_code=excluded.category_code,attributes_json=excluded.attributes_json,price_minor=excluded.price_minor,status='published',source='xianyu',last_synced_at=excluded.last_synced_at,xianyu_updated_at=coalesce(excluded.xianyu_updated_at,products.products.xianyu_updated_at),xianyu_list_rank=coalesce(excluded.xianyu_list_rank,products.products.xianyu_list_rank),source_payload_digest=excluded.source_payload_digest,config_version=products.products.config_version+1,updated_at=now()
-          returning id, (xmax = 0) as inserted`, [productId, input.accountId, input.item.externalProductRef, input.item.title, input.item.description ?? null, input.item.categoryCode ?? null, JSON.stringify(attributes), input.item.priceMinor ?? null, input.syncedAt, input.item.xianyuUpdatedAt ?? null, input.item.xianyuListRank ?? null, input.item.sourcePayloadDigest]);
+          returning id, (xmax = 0) as inserted`, [productId, input.accountId, input.item.externalProductRef, input.item.title, input.item.description ?? null, input.item.categoryCode ?? null, JSON.stringify(attributes), input.item.priceMinor ?? null, input.syncedAt, input.item.xianyuUpdatedAt ?? null, input.item.xianyuListRank ?? null, input.item.sourcePayloadDigest, input.syncedAt]);
         productId = String(inserted.rows[0]?.id ?? productId);
         action = inserted.rows[0]?.inserted ? 'created' : 'updated';
       }
@@ -1622,6 +1650,7 @@ export class PostgresStore implements Store {
     const result = await this.pool.query(`select c.id,c.item_ref,c.item_title
       from messages.conversations c
       where c.account_id=$2 and c.buyer_ref=$3
+        and c.trade_role <> 'buyer'
         and exists (select 1 from auth.account_scopes scope where scope.account_id=c.account_id and scope.admin_id=$1 and scope.status='active' and (scope.expires_at is null or scope.expires_at>now()))
       order by coalesce(c.last_message_at,c.updated_at) desc, c.id desc limit $4`, [adminId, query.accountId, query.buyerRef, limit]);
     return { items: result.rows.map((row) => this.toAutoReplyConversation(row)) };
@@ -1642,12 +1671,90 @@ export class PostgresStore implements Store {
     return result.rows[0] ? this.toConversation(result.rows[0]) : undefined;
   }
 
-  async upsertExternalConversation(input: { adminId: string; accountId: string; externalConversationRef: string; buyerRef: string; buyerDisplayName?: string; buyerAvatarUrl?: string; itemRef?: string; itemTitle?: string; itemImageUrl?: string; unreadCount?: number; lastMessagePreview?: string; lastMessageAt?: string }): Promise<ConversationRecord> {
+  async upsertExternalConversation(input: { adminId: string; accountId: string; externalConversationRef: string; buyerRef: string; buyerDisplayName?: string; buyerAvatarUrl?: string; itemRef?: string; itemTitle?: string; itemImageUrl?: string; tradeRole?: ConversationTradeRole; tradeRoleSource?: ConversationTradeRoleSource; tradeRoleItemRef?: string; itemSellerRef?: string; tradeRoleVerifiedAt?: string; unreadCount?: number; lastMessagePreview?: string; lastMessageAt?: string }): Promise<ConversationRecord> {
     if (!(await this.hasAccountScope(input.adminId, input.accountId))) throw new Error('ACCOUNT_SCOPE_FORBIDDEN');
-    const result = await this.pool.query("insert into messages.conversations (id,account_id,external_conversation_ref,buyer_ref,buyer_display_name,buyer_avatar_url,item_ref,item_title,item_image_url,unread_count,last_message_preview,last_message_at) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) on conflict (account_id,external_conversation_ref) where external_conversation_ref is not null do update set buyer_ref=excluded.buyer_ref,buyer_display_name=coalesce(excluded.buyer_display_name,messages.conversations.buyer_display_name),buyer_avatar_url=coalesce(excluded.buyer_avatar_url,messages.conversations.buyer_avatar_url),item_ref=coalesce(excluded.item_ref,messages.conversations.item_ref),item_title=coalesce(excluded.item_title,messages.conversations.item_title),item_image_url=coalesce(excluded.item_image_url,messages.conversations.item_image_url),unread_count=coalesce(excluded.unread_count,messages.conversations.unread_count),last_message_preview=case when excluded.last_message_at is not null and (messages.conversations.last_message_at is null or excluded.last_message_at>=messages.conversations.last_message_at) then coalesce(excluded.last_message_preview,messages.conversations.last_message_preview) else messages.conversations.last_message_preview end,last_message_at=case when excluded.last_message_at is not null and (messages.conversations.last_message_at is null or excluded.last_message_at>=messages.conversations.last_message_at) then excluded.last_message_at else messages.conversations.last_message_at end,version=messages.conversations.version+1,updated_at=greatest(messages.conversations.updated_at, coalesce(excluded.last_message_at, messages.conversations.updated_at)) returning *", [createId(), input.accountId, input.externalConversationRef, input.buyerRef, input.buyerDisplayName ?? null, input.buyerAvatarUrl ?? null, input.itemRef ?? null, input.itemTitle ?? null, input.itemImageUrl ?? null, input.unreadCount ?? 0, input.lastMessagePreview ?? null, input.lastMessageAt ?? null]);
+    const hasTradeRole = input.tradeRole !== undefined;
+    const insertRole: ConversationTradeRole = input.tradeRole ?? 'unknown';
+    const insertRoleSource: ConversationTradeRoleSource | null = input.tradeRoleSource ?? (hasTradeRole ? null : 'unresolved');
+    const result = await this.pool.query(`insert into messages.conversations (
+        id,account_id,external_conversation_ref,buyer_ref,buyer_display_name,buyer_avatar_url,item_ref,item_title,item_image_url,
+        trade_role,trade_role_source,trade_role_item_ref,item_seller_ref,trade_role_verified_at,
+        unread_count,last_message_preview,last_message_at
+      ) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
+      on conflict (account_id,external_conversation_ref) where external_conversation_ref is not null do update set
+        buyer_ref=excluded.buyer_ref,
+        buyer_display_name=coalesce(excluded.buyer_display_name,messages.conversations.buyer_display_name),
+        buyer_avatar_url=coalesce(excluded.buyer_avatar_url,messages.conversations.buyer_avatar_url),
+        item_ref=coalesce(excluded.item_ref,messages.conversations.item_ref),
+        item_title=case when excluded.item_ref is not null and messages.conversations.item_ref is not null and excluded.item_ref <> messages.conversations.item_ref then excluded.item_title else coalesce(excluded.item_title,messages.conversations.item_title) end,
+        item_image_url=case when excluded.item_ref is not null and messages.conversations.item_ref is not null and excluded.item_ref <> messages.conversations.item_ref then excluded.item_image_url else coalesce(excluded.item_image_url,messages.conversations.item_image_url) end,
+        trade_role=case
+          when $18::boolean then excluded.trade_role
+          when excluded.item_ref is not null and (excluded.item_ref is distinct from messages.conversations.item_ref or (messages.conversations.trade_role_item_ref is not null and excluded.item_ref <> messages.conversations.trade_role_item_ref)) then 'unknown'
+          else messages.conversations.trade_role
+        end,
+        trade_role_source=case
+          when $18::boolean then excluded.trade_role_source
+          when excluded.item_ref is not null and (excluded.item_ref is distinct from messages.conversations.item_ref or (messages.conversations.trade_role_item_ref is not null and excluded.item_ref <> messages.conversations.trade_role_item_ref)) then 'unresolved'
+          else messages.conversations.trade_role_source
+        end,
+        trade_role_item_ref=case
+          when $18::boolean then excluded.trade_role_item_ref
+          when excluded.item_ref is not null and (excluded.item_ref is distinct from messages.conversations.item_ref or (messages.conversations.trade_role_item_ref is not null and excluded.item_ref <> messages.conversations.trade_role_item_ref)) then null
+          else messages.conversations.trade_role_item_ref
+        end,
+        item_seller_ref=case
+          when $18::boolean then excluded.item_seller_ref
+          when excluded.item_ref is not null and (excluded.item_ref is distinct from messages.conversations.item_ref or (messages.conversations.trade_role_item_ref is not null and excluded.item_ref <> messages.conversations.trade_role_item_ref)) then null
+          else messages.conversations.item_seller_ref
+        end,
+        trade_role_verified_at=case
+          when $18::boolean then excluded.trade_role_verified_at
+          when excluded.item_ref is not null and (excluded.item_ref is distinct from messages.conversations.item_ref or (messages.conversations.trade_role_item_ref is not null and excluded.item_ref <> messages.conversations.trade_role_item_ref)) then null
+          else messages.conversations.trade_role_verified_at
+        end,
+        unread_count=coalesce(excluded.unread_count,messages.conversations.unread_count),
+        last_message_preview=case when excluded.last_message_at is not null and (messages.conversations.last_message_at is null or excluded.last_message_at>=messages.conversations.last_message_at) then coalesce(excluded.last_message_preview,messages.conversations.last_message_preview) else messages.conversations.last_message_preview end,
+        last_message_at=case when excluded.last_message_at is not null and (messages.conversations.last_message_at is null or excluded.last_message_at>=messages.conversations.last_message_at) then excluded.last_message_at else messages.conversations.last_message_at end,
+        version=messages.conversations.version+1,
+        updated_at=greatest(messages.conversations.updated_at, coalesce(excluded.last_message_at, messages.conversations.updated_at))
+      returning *`, [
+      createId(), input.accountId, input.externalConversationRef, input.buyerRef,
+      input.buyerDisplayName ?? null, input.buyerAvatarUrl ?? null, input.itemRef ?? null, input.itemTitle ?? null, input.itemImageUrl ?? null,
+      insertRole, insertRoleSource, input.tradeRoleItemRef ?? null, input.itemSellerRef ?? null, input.tradeRoleVerifiedAt ?? null,
+      input.unreadCount ?? 0, input.lastMessagePreview ?? null, input.lastMessageAt ?? null, hasTradeRole,
+    ]);
     return this.toConversation(result.rows[0]);
   }
 
+  async updateConversationTradeRole(input: { adminId: string; conversationId: string; tradeRole: ConversationTradeRole; tradeRoleSource?: ConversationTradeRoleSource; tradeRoleItemRef?: string; itemSellerRef?: string; tradeRoleVerifiedAt?: string }): Promise<ConversationRecord | undefined> {
+    const result = await this.pool.query(`update messages.conversations c
+      set trade_role=$3,
+          trade_role_source=$4,
+          trade_role_item_ref=$5,
+          item_seller_ref=$6,
+          trade_role_verified_at=coalesce($7::timestamptz, now()),
+          version=c.version+1
+      where c.id=$1
+        and exists (select 1 from auth.account_scopes scope where scope.account_id=c.account_id and scope.admin_id=$2 and scope.status='active' and (scope.expires_at is null or scope.expires_at>now()))
+      returning c.*`, [
+      input.conversationId,
+      input.adminId,
+      input.tradeRole,
+      input.tradeRoleSource ?? null,
+      input.tradeRoleItemRef ?? null,
+      input.itemSellerRef ?? null,
+      input.tradeRoleVerifiedAt ?? null,
+    ]);
+    return result.rows[0] ? this.toConversation(result.rows[0]) : undefined;
+  }
+
+  async getMessage(adminId: string, conversationId: string, messageId: string): Promise<MessageRecord | undefined> {
+    const conversation = await this.getConversation(adminId, conversationId);
+    if (!conversation) return undefined;
+    const result = await this.pool.query('select m.* from messages.messages m where m.id::text=$1 and m.conversation_id=$2', [messageId, conversationId]);
+    return result.rows[0] ? this.toMessage(result.rows[0]) : undefined;
+  }
   async listMessages(adminId: string, conversationId: string, query: MessageListQuery): Promise<MessageListResult> {
     const conversation = await this.getConversation(adminId, conversationId);
     if (!conversation) return { items: [], hasMore: false, latestCursor: 0, hasMoreHistory: false };
@@ -1690,6 +1797,7 @@ export class PostgresStore implements Store {
       join messages.conversations c on c.id=m.conversation_id
       join products.products p on p.id=$2::uuid and p.account_id=c.account_id
       where exists (select 1 from auth.account_scopes scope where scope.account_id=p.account_id and scope.admin_id=$1 and scope.status='active' and (scope.expires_at is null or scope.expires_at>now()))
+        and c.trade_role <> 'buyer'
         and (c.item_ref=p.id::text or c.item_ref=p.external_product_ref or m.product_ref=p.id::text or m.product_ref=p.external_product_ref)
       order by m.created_at asc, m.id asc`, [adminId, productId]);
     return result.rows.map((row) => ({ conversationId: String(row.conversation_id), conversationItemRef: row.conversation_item_ref ? String(row.conversation_item_ref) : undefined, conversationItemTitle: row.conversation_item_title ? String(row.conversation_item_title) : undefined, message: this.toMessage(row) }));
@@ -1763,9 +1871,11 @@ export class PostgresStore implements Store {
     }
   }
 
-  async createConversation(input: { adminId: string; accountId: string; buyerRef: string; buyerDisplayName?: string; buyerAvatarUrl?: string; itemRef?: string; itemTitle?: string; itemImageUrl?: string; externalConversationRef?: string }): Promise<ConversationRecord> {
+  async createConversation(input: { adminId: string; accountId: string; buyerRef: string; buyerDisplayName?: string; buyerAvatarUrl?: string; itemRef?: string; itemTitle?: string; itemImageUrl?: string; tradeRole?: ConversationTradeRole; tradeRoleSource?: ConversationTradeRoleSource; tradeRoleItemRef?: string; itemSellerRef?: string; tradeRoleVerifiedAt?: string; externalConversationRef?: string }): Promise<ConversationRecord> {
     if (!(await this.hasAccountScope(input.adminId, input.accountId))) throw new Error('ACCOUNT_SCOPE_FORBIDDEN');
-    const result = await this.pool.query('insert into messages.conversations (id,account_id,external_conversation_ref,buyer_ref,buyer_display_name,buyer_avatar_url,item_ref,item_title,item_image_url) values ($1,$2,$3,$4,$5,$6,$7,$8,$9) returning *', [createId(), input.accountId, input.externalConversationRef ?? null, input.buyerRef, input.buyerDisplayName ?? null, input.buyerAvatarUrl ?? null, input.itemRef ?? null, input.itemTitle ?? null, input.itemImageUrl ?? null]);
+    const tradeRole: ConversationTradeRole = input.tradeRole ?? 'seller';
+    const tradeRoleSource: ConversationTradeRoleSource | null = input.tradeRoleSource ?? (input.tradeRole ? null : 'local_seed');
+    const result = await this.pool.query('insert into messages.conversations (id,account_id,external_conversation_ref,buyer_ref,buyer_display_name,buyer_avatar_url,item_ref,item_title,item_image_url,trade_role,trade_role_source,trade_role_item_ref,item_seller_ref,trade_role_verified_at) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) returning *', [createId(), input.accountId, input.externalConversationRef ?? null, input.buyerRef, input.buyerDisplayName ?? null, input.buyerAvatarUrl ?? null, input.itemRef ?? null, input.itemTitle ?? null, input.itemImageUrl ?? null, tradeRole, tradeRoleSource, input.tradeRoleItemRef ?? null, input.itemSellerRef ?? null, input.tradeRoleVerifiedAt ?? null]);
     return this.toConversation(result.rows[0]);
   }
 
@@ -1917,12 +2027,12 @@ export class PostgresStore implements Store {
     const total = Number(count.rows[0]?.count ?? 0);
     const limitIndex = params.length + 1;
     const offsetIndex = params.length + 2;
-    const rows = await this.pool.query(`select r.*, c.buyer_display_name, p.title as product_title, m.body_text as inbound_message_preview, extract(epoch from (r.updated_at-r.created_at))*1000 as duration_ms from messages.auto_reply_runs r left join messages.conversations c on c.id=r.conversation_id left join products.products p on p.id=r.product_id left join messages.messages m on m.id=r.inbound_message_id where ${where} order by r.created_at desc, r.id desc limit $${limitIndex} offset $${offsetIndex}`, [...params, pageSize, (page - 1) * pageSize]);
+    const rows = await this.pool.query(`select r.*, c.buyer_display_name, c.trade_role as conversation_trade_role, c.trade_role_source as conversation_trade_role_source, c.item_seller_ref, p.title as product_title, m.body_text as inbound_message_preview, extract(epoch from (r.updated_at-r.created_at))*1000 as duration_ms from messages.auto_reply_runs r left join messages.conversations c on c.id=r.conversation_id left join products.products p on p.id=r.product_id left join messages.messages m on m.id=r.inbound_message_id where ${where} order by r.created_at desc, r.id desc limit $${limitIndex} offset $${offsetIndex}`, [...params, pageSize, (page - 1) * pageSize]);
     return { items: rows.rows.map((row) => this.toAutoReplyRunListItem(row)), page, pageSize, total, totalPages: Math.max(1, Math.ceil(total / pageSize)) };
   }
 
   async getAutoReplyRunDetail(adminId: string, runId: string): Promise<AutoReplyRunDetailRecord | undefined> {
-    const result = await this.pool.query(`select r.*, c.buyer_display_name, p.title as product_title, m.body_text as inbound_message_preview, extract(epoch from (r.updated_at-r.created_at))*1000 as duration_ms from messages.auto_reply_runs r left join messages.conversations c on c.id=r.conversation_id left join products.products p on p.id=r.product_id left join messages.messages m on m.id=r.inbound_message_id where r.id=$1 and r.admin_id=$2 and exists (select 1 from auth.account_scopes scope where scope.admin_id=$2 and scope.account_id=r.account_id and scope.status='active' and (scope.expires_at is null or scope.expires_at>now()))`, [runId, adminId]);
+    const result = await this.pool.query(`select r.*, c.buyer_display_name, c.trade_role as conversation_trade_role, c.trade_role_source as conversation_trade_role_source, c.item_seller_ref, p.title as product_title, m.body_text as inbound_message_preview, extract(epoch from (r.updated_at-r.created_at))*1000 as duration_ms from messages.auto_reply_runs r left join messages.conversations c on c.id=r.conversation_id left join products.products p on p.id=r.product_id left join messages.messages m on m.id=r.inbound_message_id where r.id=$1 and r.admin_id=$2 and exists (select 1 from auth.account_scopes scope where scope.admin_id=$2 and scope.account_id=r.account_id and scope.status='active' and (scope.expires_at is null or scope.expires_at>now()))`, [runId, adminId]);
     if (!result.rows[0]) return undefined;
     const run = this.toAutoReplyRunListItem(result.rows[0]);
     const [events, conversation, inboundResult, outboundResult, product] = await Promise.all([
@@ -2732,8 +2842,8 @@ export class PostgresStore implements Store {
     };
   }
 
-  private toConversation(row: Row): ConversationRecord { return { id: String(row.id), accountId: String(row.account_id), externalConversationRef: row.external_conversation_ref ? String(row.external_conversation_ref) : undefined, buyerRef: String(row.buyer_ref), buyerDisplayName: row.buyer_display_name ? String(row.buyer_display_name) : undefined, buyerAvatarUrl: row.buyer_avatar_url ? String(row.buyer_avatar_url) : undefined, itemRef: row.item_ref ? String(row.item_ref) : undefined, itemTitle: row.item_title ? String(row.item_title) : undefined, itemImageUrl: row.item_image_url ? String(row.item_image_url) : undefined, unreadCount: Number(row.unread_count ?? 0), lastMessagePreview: row.last_message_preview ? String(row.last_message_preview) : undefined, lastMessageAt: iso(row.last_message_at), handlingMode: row.handling_mode as ConversationRecord['handlingMode'], version: Number(row.version ?? 1), createdAt: dateIso(row.created_at), updatedAt: dateIso(row.updated_at) }; }
-  private toMessage(row: Row): MessageRecord { const riskFlags = Array.isArray(row.risk_flags) ? row.risk_flags.map(String) : []; return { id: String(row.id), conversationId: String(row.conversation_id), accountId: String(row.account_id), direction: row.direction as MessageRecord['direction'], senderRole: row.sender_role as MessageRecord['senderRole'], bodyType: row.body_type as MessageRecord['bodyType'], bodyText: row.body_text ? String(row.body_text) : undefined, bodyRef: row.body_ref ? String(row.body_ref) : undefined, redactionState: row.redaction_state as MessageRecord['redactionState'], status: row.status as MessageRecord['status'], readStatus: Number(row.read_status ?? 0) === 2 ? 2 : 0, readAt: iso(row.read_at), externalMessageRef: row.external_message_ref ? String(row.external_message_ref) : undefined, source: row.source as MessageRecord['source'], orderRef: row.order_ref ? String(row.order_ref) : undefined, productRef: row.product_ref ? String(row.product_ref) : undefined, riskFlags, handlingMode: row.handling_mode as MessageRecord['handlingMode'], createdAt: new Date(String(row.created_at)).toISOString() }; }
+  private toConversation(row: Row): ConversationRecord { const rawRole = row.trade_role ? String(row.trade_role) : 'unknown'; const tradeRole: ConversationTradeRole = rawRole === 'seller' || rawRole === 'buyer' ? rawRole : 'unknown'; return { id: String(row.id), accountId: String(row.account_id), externalConversationRef: row.external_conversation_ref ? String(row.external_conversation_ref) : undefined, buyerRef: String(row.buyer_ref), buyerDisplayName: row.buyer_display_name ? String(row.buyer_display_name) : undefined, buyerAvatarUrl: row.buyer_avatar_url ? String(row.buyer_avatar_url) : undefined, itemRef: row.item_ref ? String(row.item_ref) : undefined, itemTitle: row.item_title ? String(row.item_title) : undefined, itemImageUrl: row.item_image_url ? String(row.item_image_url) : undefined, tradeRole, tradeRoleSource: row.trade_role_source ? String(row.trade_role_source) as ConversationTradeRoleSource : undefined, tradeRoleItemRef: row.trade_role_item_ref ? String(row.trade_role_item_ref) : undefined, itemSellerRef: row.item_seller_ref ? String(row.item_seller_ref) : undefined, tradeRoleVerifiedAt: iso(row.trade_role_verified_at), unreadCount: Number(row.unread_count ?? 0), lastMessagePreview: row.last_message_preview ? String(row.last_message_preview) : undefined, lastMessageAt: iso(row.last_message_at), handlingMode: row.handling_mode as ConversationRecord['handlingMode'], version: Number(row.version ?? 1), createdAt: dateIso(row.created_at), updatedAt: dateIso(row.updated_at) }; }
+  private toMessage(row: Row): MessageRecord { const riskFlags = Array.isArray(row.risk_flags) ? row.risk_flags.map(String) : []; return { id: String(row.id), conversationId: String(row.conversation_id), accountId: String(row.account_id), direction: row.direction as MessageRecord['direction'], senderRole: row.sender_role as MessageRecord['senderRole'], bodyType: row.body_type as MessageRecord['bodyType'], bodyText: row.body_text ? String(row.body_text) : undefined, bodyRef: row.body_ref ? String(row.body_ref) : undefined, redactionState: row.redaction_state as MessageRecord['redactionState'], status: row.status as MessageRecord['status'], readStatus: Number(row.read_status ?? 0) === 2 ? 2 : 0, readAt: iso(row.read_at), externalMessageRef: row.external_message_ref ? String(row.external_message_ref) : undefined, source: row.source as MessageRecord['source'], orderRef: row.order_ref ? String(row.order_ref) : undefined, productRef: row.product_ref ? String(row.product_ref) : undefined, riskFlags, handlingMode: row.handling_mode as MessageRecord['handlingMode'], createdAt: dateIso(row.created_at) }; }
   private toAutoReplyRun(row: Row): AutoReplyRunRecord {
     const riskFlags = Array.isArray(row.risk_flags) ? row.risk_flags.map(String) : [];
     const orderRefs = Array.isArray(row.order_refs) ? row.order_refs.map(String) : [];
@@ -2741,7 +2851,7 @@ export class PostgresStore implements Store {
   }
   private toAutoReplyRunEvent(row: Row): AutoReplyRunEventRecord { const payload = row.payload_json && typeof row.payload_json === 'object' && !Array.isArray(row.payload_json) ? row.payload_json as Record<string, unknown> : {}; return { id: String(row.id), runId: String(row.run_id), accountId: String(row.account_id), sequence: Number(row.sequence), eventType: String(row.event_type), stage: row.stage as AutoReplyRunStage, status: row.status as AutoReplyRunStatus, occurredAt: dateIso(row.occurred_at), durationMs: row.duration_ms === null || row.duration_ms === undefined ? undefined : Number(row.duration_ms), traceId: row.trace_id ? String(row.trace_id) : undefined, payload: { ...payload } }; }
   private toInboundInbox(row: Row): InboundInboxRecord { return { id: String(row.id), adminId: String(row.admin_id), accountId: String(row.account_id), conversationId: String(row.conversation_id), inboundMessageId: String(row.inbound_message_id), externalConversationRef: String(row.external_conversation_ref), externalMessageRef: String(row.external_message_ref), sourceEventId: row.source_event_id ? String(row.source_event_id) : undefined, sourceSequence: row.source_sequence === null || row.source_sequence === undefined ? undefined : Number(row.source_sequence), status: row.status as InboundInboxRecord['status'], attempt: Number(row.attempt ?? 0), availableAt: dateIso(row.available_at), lockedAt: iso(row.locked_at), leaseExpiresAt: iso(row.lease_expires_at), leaseOwner: row.lease_owner ? String(row.lease_owner) : undefined, lastErrorCode: row.last_error_code ? String(row.last_error_code) : undefined, lastErrorDigest: row.last_error_digest ? String(row.last_error_digest) : undefined, lastErrorAt: iso(row.last_error_at), processedAt: iso(row.processed_at), createdAt: dateIso(row.created_at), updatedAt: dateIso(row.updated_at) }; }
-  private toAutoReplyRunListItem(row: Row): AutoReplyRunListItem { const run = this.toAutoReplyRun(row); return { ...run, ...projectAutoReplyRun(run), stage: autoReplyStageForStatus(run.status), durationMs: Math.max(0, Number(row.duration_ms ?? (Date.parse(run.updatedAt) - Date.parse(run.createdAt)))), buyerDisplayName: row.buyer_display_name ? String(row.buyer_display_name) : undefined, productTitle: row.product_title ? String(row.product_title) : undefined, inboundMessagePreview: row.inbound_message_preview ? String(row.inbound_message_preview).slice(0, 180) : undefined }; }
+  private toAutoReplyRunListItem(row: Row): AutoReplyRunListItem { const run = this.toAutoReplyRun(row); const rawRole = row.conversation_trade_role ? String(row.conversation_trade_role) : undefined; const conversationTradeRole: ConversationTradeRole | undefined = rawRole === 'seller' || rawRole === 'buyer' || rawRole === 'unknown' ? rawRole : undefined; return { ...run, ...projectAutoReplyRun(run), stage: autoReplyStageForStatus(run.status), durationMs: Math.max(0, Number(row.duration_ms ?? (Date.parse(run.updatedAt) - Date.parse(run.createdAt)))), buyerDisplayName: row.buyer_display_name ? String(row.buyer_display_name) : undefined, conversationTradeRole, conversationTradeRoleSource: row.conversation_trade_role_source ? String(row.conversation_trade_role_source) as ConversationTradeRoleSource : undefined, itemSellerRef: row.item_seller_ref ? String(row.item_seller_ref) : undefined, productTitle: row.product_title ? String(row.product_title) : undefined, inboundMessagePreview: row.inbound_message_preview ? String(row.inbound_message_preview).slice(0, 180) : undefined }; }
   private statusForAutoReplyStage(stage: AutoReplyRunStage): AutoReplyRunStatus { const map: Record<AutoReplyRunStage, AutoReplyRunStatus> = { gateway_received: 'received', intent_recognition: 'classified', context_read: 'context_loaded', reply_generation: 'generated', sending: 'simulated', persisted: 'persisted', handoff: 'handoff', skipped: 'skipped', failed: 'failed' }; return map[stage]; }
   private toConversationEvent(row: Row): ConversationEventRecord { const payload = row.payload_json && typeof row.payload_json === 'object' && !Array.isArray(row.payload_json) ? row.payload_json as Record<string, unknown> : {}; return { eventId: String(row.event_id), conversationId: String(row.conversation_id), accountId: String(row.account_id), cursor: Number(row.cursor), type: row.type as ConversationEventRecord['type'], occurredAt: new Date(String(row.occurred_at)).toISOString(), traceId: String(row.trace_id), payload }; }
 
@@ -2756,7 +2866,7 @@ export class PostgresStore implements Store {
   }
   private toProduct(row: Row): ProductRecord {
     const attributes = row.attributes_json && typeof row.attributes_json === 'object' && !Array.isArray(row.attributes_json) ? row.attributes_json as Record<string, unknown> : {};
-    return { id: String(row.id), accountId: String(row.account_id), externalProductRef: row.external_product_ref ? String(row.external_product_ref) : undefined, title: String(row.title), description: row.description ? String(row.description) : undefined, categoryCode: row.category_code ? String(row.category_code) : undefined, attributes: { ...attributes }, defaultReplyTemplate: row.default_reply_template ? String(row.default_reply_template) : undefined, knowledgeBase: row.knowledge_base ? String(row.knowledge_base) : undefined, configVersion: Number(row.config_version ?? 1), priceMinor: row.price_minor === null || row.price_minor === undefined ? undefined : Number(row.price_minor), status: row.status as ProductRecord['status'], source: (row.source ?? 'local') as ProductRecord['source'], lastSyncedAt: iso(row.last_synced_at), xianyuUpdatedAt: iso(row.xianyu_updated_at), xianyuListRank: row.xianyu_list_rank === null || row.xianyu_list_rank === undefined ? undefined : Number(row.xianyu_list_rank), sourcePayloadDigest: row.source_payload_digest ? String(row.source_payload_digest) : undefined, createdAt: new Date(String(row.created_at)).toISOString(), updatedAt: new Date(String(row.updated_at)).toISOString(), skuCount: Number(row.sku_count ?? 0), assetCount: Number(row.asset_count ?? 0), couponBatches: this.toProductCouponBatches(row.coupon_batches) };
+    return { id: String(row.id), accountId: String(row.account_id), externalProductRef: row.external_product_ref ? String(row.external_product_ref) : undefined, title: String(row.title), description: row.description ? String(row.description) : undefined, categoryCode: row.category_code ? String(row.category_code) : undefined, attributes: { ...attributes }, defaultReplyTemplate: row.default_reply_template ? String(row.default_reply_template) : undefined, knowledgeBase: row.knowledge_base ? String(row.knowledge_base) : undefined, configVersion: Number(row.config_version ?? 1), priceMinor: row.price_minor === null || row.price_minor === undefined ? undefined : Number(row.price_minor), status: row.status as ProductRecord['status'], source: (row.source ?? 'local') as ProductRecord['source'], lastSyncedAt: iso(row.last_synced_at), xianyuUpdatedAt: iso(row.xianyu_updated_at), xianyuListRank: row.xianyu_list_rank === null || row.xianyu_list_rank === undefined ? undefined : Number(row.xianyu_list_rank), sourcePayloadDigest: row.source_payload_digest ? String(row.source_payload_digest) : undefined, autoReplyEnabled: row.auto_reply_enabled !== false, autoReplyEnabledAt: iso(row.auto_reply_enabled_at), createdAt: new Date(String(row.created_at)).toISOString(), updatedAt: new Date(String(row.updated_at)).toISOString(), skuCount: Number(row.sku_count ?? 0), assetCount: Number(row.asset_count ?? 0), couponBatches: this.toProductCouponBatches(row.coupon_batches) };
   }
   private toAutoReplyProduct(row: Row): AutoReplyProductContext {
     return {
@@ -2977,6 +3087,192 @@ export class PostgresStore implements Store {
       lastErrorCode: row.last_error_code ? String(row.last_error_code) : undefined, lastErrorDigest: row.last_error_digest ? String(row.last_error_digest) : undefined, externalOutcome: row.external_outcome ? row.external_outcome as AutoReplyOutboxRecord['externalOutcome'] : undefined,
       idempotencyKey: String(row.idempotency_key), payload: { ...payload }, externalMessageRef: row.external_message_ref ? String(row.external_message_ref) : undefined, outboundMessageId: row.outbound_message_id ? String(row.outbound_message_id) : undefined, traceId: row.trace_id ? String(row.trace_id) : undefined,
       createdAt: dateIso(row.created_at), updatedAt: dateIso(row.updated_at ?? row.created_at),
+    };
+  }
+
+  async getAccountProxy(adminId: string, accountId: string): Promise<AccountProxyRecord | undefined> {
+    if (!await this.hasAccountScope(adminId, accountId)) return undefined;
+    const result = await this.pool.query('select * from accounts.account_proxy_configs where account_id=$1', [accountId]);
+    return result.rows[0] ? this.toAccountProxy(result.rows[0]) : undefined;
+  }
+
+  async listAccountProxies(adminId: string, accountIds: string[]): Promise<AccountProxyRecord[]> {
+    const unique = [...new Set(accountIds.filter(Boolean))];
+    if (unique.length === 0) return [];
+    const result = await this.pool.query(
+      `select p.*
+       from accounts.account_proxy_configs p
+       join auth.account_scopes s on s.account_id = p.account_id
+       where s.admin_id = $1 and s.status = 'active' and p.account_id = any($2::uuid[])`,
+      [adminId, unique],
+    );
+    return result.rows.map((row) => this.toAccountProxy(row));
+  }
+
+  async countSharedAccountProxyEndpoints(adminId: string, accountId: string, host: string, port: number): Promise<number> {
+    const result = await this.pool.query(
+      `select count(distinct p.account_id)::int as total
+       from accounts.account_proxy_configs p
+       join auth.account_scopes s on s.account_id = p.account_id
+       where s.admin_id = $1 and s.status = 'active'
+         and p.account_id <> $2 and p.mode = 'proxy'
+         and lower(p.host) = lower($3) and p.port = $4`,
+      [adminId, accountId, host, port],
+    );
+    return Number(result.rows[0]?.total ?? 0);
+  }
+
+  async countSharedTailscaleExitNodes(adminId: string, accountId: string, exitNodeIp: string): Promise<number> {
+    const result = await this.pool.query(
+      `select count(distinct p.account_id)::int as total
+       from accounts.account_proxy_configs p
+       join auth.account_scopes s on s.account_id = p.account_id
+       where s.admin_id = $1 and s.status = 'active'
+         and p.account_id <> $2 and p.mode = 'tailscale_exit_node'
+         and lower(p.exit_node_ip) = lower($3)`,
+      [adminId, accountId, exitNodeIp],
+    );
+    return Number(result.rows[0]?.total ?? 0);
+  }
+
+  async upsertAccountProxy(input: UpsertAccountProxyInput): Promise<AccountProxyRecord> {
+    if (!await this.hasAccountScope(input.adminId, input.accountId)) {
+      throw new Error('ACCOUNT_SCOPE_FORBIDDEN');
+    }
+    const client = await this.pool.connect();
+    try {
+      await client.query('begin');
+      const existingResult = await client.query('select * from accounts.account_proxy_configs where account_id=$1 for update', [input.accountId]);
+      const existing = existingResult.rows[0] ? this.toAccountProxy(existingResult.rows[0]) : undefined;
+      const currentVersion = existing?.configVersion ?? 1;
+      if (input.expectedConfigVersion !== undefined && input.expectedConfigVersion !== currentVersion) {
+        throw new Error('ACCOUNT_PROXY_VERSION_CONFLICT');
+      }
+      const nextVersion = existing ? existing.configVersion + 1 : 2;
+      const endpointChanged = !existing
+        || existing.mode !== input.mode
+        || existing.protocol !== input.protocol
+        || existing.host !== input.host
+        || existing.port !== input.port
+        || existing.username !== input.username
+        || existing.passwordFingerprint !== input.passwordFingerprint
+        || existing.exitNodeIp !== input.exitNodeIp;
+      const protocol = input.mode === 'proxy' ? input.protocol ?? null : null;
+      const host = input.mode === 'proxy' ? input.host ?? null : null;
+      const port = input.mode === 'proxy' ? input.port ?? null : null;
+      const username = input.mode === 'proxy' ? input.username ?? null : null;
+      const passwordCiphertext = input.mode === 'proxy' ? input.passwordCiphertext ?? null : null;
+      const passwordFingerprint = input.mode === 'proxy' ? input.passwordFingerprint ?? null : null;
+      const exitNodeIp = input.mode === 'tailscale_exit_node' ? input.exitNodeIp ?? null : null;
+      const exitNodeName = input.mode === 'tailscale_exit_node' ? input.exitNodeName ?? null : null;
+      const lastCheckStatus = endpointChanged ? null : existing?.lastCheckStatus ?? null;
+      const lastExitIp = endpointChanged ? null : existing?.lastExitIp ?? null;
+      const lastLatencyMs = endpointChanged ? null : existing?.lastLatencyMs ?? null;
+      const lastCheckedAt = endpointChanged ? null : existing?.lastCheckedAt ?? null;
+      const lastErrorCode = endpointChanged ? null : existing?.lastErrorCode ?? null;
+      const lastErrorMessage = endpointChanged ? null : existing?.lastErrorMessage ?? null;
+      const saved = await client.query(
+        `insert into accounts.account_proxy_configs (
+           account_id, mode, protocol, host, port, username, password_ciphertext, password_fingerprint,
+           exit_node_ip, exit_node_name,
+           fail_closed, config_version, last_check_status, last_exit_ip, last_latency_ms, last_checked_at,
+           last_error_code, last_error_message, created_at, updated_at
+         ) values (
+           $1, $2, $3, $4, $5, $6, $7, $8,
+           $9, $10,
+           $11, $12, $13, $14, $15, $16,
+           $17, $18, now(), now()
+         )
+         on conflict (account_id) do update set
+           mode = excluded.mode,
+           protocol = excluded.protocol,
+           host = excluded.host,
+           port = excluded.port,
+           username = excluded.username,
+           password_ciphertext = excluded.password_ciphertext,
+           password_fingerprint = excluded.password_fingerprint,
+           exit_node_ip = excluded.exit_node_ip,
+           exit_node_name = excluded.exit_node_name,
+           fail_closed = excluded.fail_closed,
+           config_version = excluded.config_version,
+           last_check_status = excluded.last_check_status,
+           last_exit_ip = excluded.last_exit_ip,
+           last_latency_ms = excluded.last_latency_ms,
+           last_checked_at = excluded.last_checked_at,
+           last_error_code = excluded.last_error_code,
+           last_error_message = excluded.last_error_message,
+           updated_at = now()
+         returning *`,
+        [
+          input.accountId, input.mode, protocol, host, port, username, passwordCiphertext, passwordFingerprint,
+          exitNodeIp, exitNodeName,
+          input.failClosed, nextVersion, lastCheckStatus, lastExitIp, lastLatencyMs, lastCheckedAt,
+          lastErrorCode, lastErrorMessage,
+        ],
+      );
+      await client.query('commit');
+      return this.toAccountProxy(saved.rows[0]);
+    } catch (error) {
+      await client.query('rollback').catch(() => undefined);
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  async recordAccountProxyCheck(input: RecordAccountProxyCheckInput): Promise<AccountProxyRecord | undefined> {
+    if (!await this.hasAccountScope(input.adminId, input.accountId)) return undefined;
+    const result = await this.pool.query(
+      `update accounts.account_proxy_configs
+       set last_check_status = $2,
+           last_exit_ip = $3,
+           last_latency_ms = $4,
+           last_checked_at = $5,
+           last_error_code = $6,
+           last_error_message = $7,
+           updated_at = now()
+       where account_id = $1
+       returning *`,
+      [
+        input.accountId,
+        input.status,
+        input.exitIp ?? null,
+        input.latencyMs ?? null,
+        input.checkedAt,
+        input.status === 'ok' ? null : input.errorCode ?? null,
+        input.status === 'ok' ? null : input.errorMessage ?? null,
+      ],
+    );
+    return result.rows[0] ? this.toAccountProxy(result.rows[0]) : undefined;
+  }
+
+  private toAccountProxy(row: Row): AccountProxyRecord {
+    const mode: AccountProxyMode = row.mode === 'proxy'
+      ? 'proxy'
+      : row.mode === 'tailscale_exit_node'
+        ? 'tailscale_exit_node'
+        : 'direct';
+    return {
+      accountId: String(row.account_id),
+      mode,
+      protocol: row.protocol ? String(row.protocol) as AccountProxyProtocol : undefined,
+      host: row.host ? String(row.host) : undefined,
+      port: row.port !== null && row.port !== undefined ? Number(row.port) : undefined,
+      username: row.username ? String(row.username) : undefined,
+      passwordCiphertext: row.password_ciphertext ? String(row.password_ciphertext) : undefined,
+      passwordFingerprint: row.password_fingerprint ? String(row.password_fingerprint) : undefined,
+      exitNodeIp: row.exit_node_ip ? String(row.exit_node_ip) : undefined,
+      exitNodeName: row.exit_node_name ? String(row.exit_node_name) : undefined,
+      failClosed: row.fail_closed !== false,
+      configVersion: Number(row.config_version ?? 1),
+      lastCheckStatus: row.last_check_status ? String(row.last_check_status) as AccountProxyCheckStatus : undefined,
+      lastExitIp: row.last_exit_ip ? String(row.last_exit_ip) : undefined,
+      lastLatencyMs: row.last_latency_ms !== null && row.last_latency_ms !== undefined ? Number(row.last_latency_ms) : undefined,
+      lastCheckedAt: iso(row.last_checked_at),
+      lastErrorCode: row.last_error_code ? String(row.last_error_code) : undefined,
+      lastErrorMessage: row.last_error_message ? String(row.last_error_message) : undefined,
+      createdAt: dateIso(row.created_at),
+      updatedAt: dateIso(row.updated_at ?? row.created_at),
     };
   }
 }

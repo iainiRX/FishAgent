@@ -7,8 +7,10 @@ const settingsPageSource = readFileSync(fileURLToPath(new URL('./SettingsPage.ts
 describe('SettingsPage default tab', () => {
   it('removes the deprecated tabs and keeps invite management admin-only', () => { expect(settingsPageSource).not.toContain("id: 'credentials'"); expect(settingsPageSource).not.toContain("id: 'safety'"); expect(settingsPageSource).not.toContain("id: 'outbox'"); expect(settingsPageSource).not.toContain("id: 'plugins'"); expect(settingsPageSource).toContain("id: 'invites'"); expect(settingsPageSource).toContain("adminRole === 'admin'"); });
 
-  it('opens on the Auto Reply Agent tab', () => {
+  it('opens on the Auto Reply Agent tab and includes the account network proxy tab', () => {
     expect(settingsPageSource).toContain("useState<TabKey>('autoReply')");
     expect(settingsPageSource).not.toContain("useState<TabKey>('credentials')");
+    expect(settingsPageSource).toContain("id: 'proxy'");
+    expect(settingsPageSource).toContain("label: '网络代理'");
   });
 });

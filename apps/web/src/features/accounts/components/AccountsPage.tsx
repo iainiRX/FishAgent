@@ -17,9 +17,12 @@ import { accountErrorMessage } from '../feedback';
 import { useToast } from '../../../shared/ui/ToastProvider';
 import './accounts.css';
 
-export interface AccountsPageProps { api?: AccountsApi; }
+export interface AccountsPageProps {
+  api?: AccountsApi;
+  onConfigureProxy?: (account: AccountVM) => void;
+}
 
-export function AccountsPage({ api: providedApi }: AccountsPageProps) {
+export function AccountsPage({ api: providedApi, onConfigureProxy }: AccountsPageProps) {
   const api = useMemo(() => resolveRuntimeApi(providedApi, createMockAccountsApi, 'ACCOUNTS_API_NOT_PROVIDED'), [providedApi]);
   const controller = useAccountsController({ api });
   const { showToast, dismissToast } = useToast();
@@ -82,6 +85,25 @@ export function AccountsPage({ api: providedApi }: AccountsPageProps) {
     }
   }
 
+  async function configureProxy(account: AccountVM) {
+    try {
+      if (account.id !== currentAccountId && account.status !== 'disabled') {
+        await setCurrentAccountId(account.id);
+      }
+    } catch {
+      // Proceed to settings with accountId query parameter even if switching throws.
+    }
+    if (onConfigureProxy) {
+      onConfigureProxy(account);
+      return;
+    }
+    if (typeof window !== 'undefined') {
+      const target = `/settings?tab=proxy&accountId=${encodeURIComponent(account.id)}`;
+      window.history.pushState({}, '', target);
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    }
+  }
+
   function requestDeleteAccount(account: AccountVM) {
     setDeleteAccountTarget(account);
   }
@@ -117,7 +139,7 @@ export function AccountsPage({ api: providedApi }: AccountsPageProps) {
       </div>
       <article className="card panel accounts-domain-panel">
         <AccountToolbar filters={controller.filters} phase={controller.state.phase} onSearchChange={controller.setSearch} onStatusChange={(status) => controller.setFilters((previous) => ({ ...previous, status, page: 1 }))} onConnectionStatusChange={(connectionStatus) => controller.setFilters((previous) => ({ ...previous, connectionStatus, page: 1 }))} onRefresh={controller.reload} onAddAccount={() => openLogin()} />
-        {controller.state.phase === 'success' && <AccountTable accounts={accounts} activeAccountId={currentAccountId} page={page} total={total} totalPages={totalPages} onPageChange={(nextPage) => controller.setFilters((previous) => ({ ...previous, page: Math.max(1, Math.min(nextPage, totalPages)) }))} onReauthorize={openLogin} onSwitch={switchAccount} onDelete={requestDeleteAccount} />}
+        {controller.state.phase === 'success' && <AccountTable accounts={accounts} activeAccountId={currentAccountId} page={page} total={total} totalPages={totalPages} onPageChange={(nextPage) => controller.setFilters((previous) => ({ ...previous, page: Math.max(1, Math.min(nextPage, totalPages)) }))} onReauthorize={openLogin} onSwitch={switchAccount} onDelete={requestDeleteAccount} onConfigureProxy={(account) => { void configureProxy(account); }} />}
         <AccountStateView phase={controller.state.phase} error={controller.state.error} onRetry={controller.reload} hasAccounts={contextAccounts.length > 0} onAddAccount={() => openLogin()} />
       </article>
       {loginOpen && <AccountLoginModal api={api} account={loginAccount} initialMethod={loginMethod} onClose={closeLogin} onStatusChanged={() => { void controller.reload(); void refreshAccounts(); }} onCompleted={() => { void controller.reload(); void refreshAccounts(); closeLogin(); }} />}

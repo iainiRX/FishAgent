@@ -1,11 +1,15 @@
 import { randomUUID } from 'node:crypto';
 import { assertXianyuSystemUserPoolReady, isXianyuSystemUser, XIANYU_SYSTEM_USER_IGNORED } from './xianyu-system-users.js';
+import { DEFAULT_AUTO_REPLY_MAX_MESSAGE_AGE_MS, evaluateInboundMessageRecency, HISTORICAL_MESSAGE_IGNORED } from './auto-reply-freshness.js';
+import { CONVERSATION_BUYER_ROLE_IGNORED, CONVERSATION_ROLE_UNVERIFIED, ConversationTradeRoleResolver, evaluateSellerAutoReplyRoleGate, isStoredTradeRoleFresh, normalizeTradeIdentity, type TradeRoleResolution } from './conversation-trade-role.js';
 import type { AccountRecord, AccountVerificationRisk, ConversationRecord, CredentialRecord, InboundInboxRecord, Store } from './domain.js';
 import { ServiceError } from './services.js';
 import { classifyXianyuFailure } from './xianyu-account-health.js';
 import type { MessageService } from './messages.js';
 import type { AutoReplyProcessResult, AutoReplyService } from './auto-reply.js';
 import { XianyuImClient, XianyuImMessageEvent, XianyuImReadReceiptEvent, XianyuImCredential, type XianyuImClientOptions, XIANYU_IM_TOKEN_API } from './xianyu-im.js';
+import type { AccountProxyService } from './account-proxy-service.js';
+import { isAccountProxyError } from './account-proxy-policy.js';
 import { hasXianyuStructuredSystemMarker, matchesXianyuOrderStatus, parseXianyuSystemMessageKind } from './xianyu-system-message.js';
 import { XianyuMtopClient } from './xianyu-mtop.js';
 import type { ProductAutomationImEventResult, ProductAutomationTrigger } from './product-automation-trigger.js';
@@ -41,6 +45,7 @@ async function prepareImSend<T>(work: () => Promise<T>): Promise<T> {
 export class XianyuImService {
   private readonly clients = new Map<string, XianyuImClient>();
   private readonly clientInFlight = new Map<string, Promise<XianyuImClient>>();
+  private readonly clientResetEpoch = new Map<string, number>();
   private readonly verificationInFlight = new Map<string, Promise<XianyuVerificationBrowserResult>>();
   private readonly verificationRetryAfter = new Map<string, number>();
   private readonly recoveryInFlight = new Map<string, Promise<void>>();
@@ -60,9 +65,13 @@ export class XianyuImService {
   private closed = false;
   private readonly deletedAccounts = new Set<string>();
   private readonly identityCache = new Map<string, { buyerDisplayName?: string; buyerAvatarUrl?: string }>();
+  private readonly tradeRoleResolver: ConversationTradeRoleResolver;
+  private readonly maxAutoReplyMessageAgeMs: number;
   private readonly inboundInboxWorker: InboundInboxWorker;
   private inboundInboxWakeInFlight?: Promise<void>;
   private inboundInboxWakeRequested = false;
+  private readonly autoReplyEnqueueGate?: (input: { adminId: string; accountId: string; messageAt: string; itemRef?: string }) => Promise<boolean>;
+  private readonly autoReplySendGate?: (input: { adminId: string; accountId: string; conversationId: string; inboundMessageId?: string }) => Promise<void>;
 
   constructor(
     private readonly store: Store,
@@ -75,7 +84,21 @@ export class XianyuImService {
     private readonly notifyVerificationRequired?: (adminId: string, accountId: string, source: string) => Promise<void>,
     private readonly ownerClient?: XianyuImOwnerClient,
     private readonly imClientFactory: (options: XianyuImClientOptions) => XianyuImClient = options => new XianyuImClient(options),
+    tradeRoleResolver?: ConversationTradeRoleResolver,
+    maxAutoReplyMessageAgeMs = DEFAULT_AUTO_REPLY_MAX_MESSAGE_AGE_MS,
+    private readonly accountProxy?: Pick<AccountProxyService, 'getWebSocketFactoryForAccount' | 'recordRuntimeTransportOutcome'>,
+    autoReplyEnqueueGate?: (input: { adminId: string; accountId: string; messageAt: string; itemRef?: string }) => Promise<boolean>,
+    autoReplySendGate?: (input: { adminId: string; accountId: string; conversationId: string; inboundMessageId?: string }) => Promise<void>,
   ) {
+    this.autoReplyEnqueueGate = autoReplyEnqueueGate;
+    this.autoReplySendGate = autoReplySendGate;
+    this.maxAutoReplyMessageAgeMs = maxAutoReplyMessageAgeMs > 0 ? maxAutoReplyMessageAgeMs : DEFAULT_AUTO_REPLY_MAX_MESSAGE_AGE_MS;
+    this.tradeRoleResolver = tradeRoleResolver ?? new ConversationTradeRoleResolver(
+      store,
+      typeof mtop.fetchItemDetailForRoleLookup === 'function'
+        ? { lookupItemSeller: (adminId, accountId, itemRef) => mtop.fetchItemDetailForRoleLookup(adminId, accountId, itemRef) }
+        : undefined,
+    );
     this.inboundInboxWorker = new InboundInboxWorker(store, this, {
       workerId: `listener-fallback:${process.pid}:${randomUUID()}`,
       batchSize: 10,
@@ -109,7 +132,39 @@ export class XianyuImService {
         enrichedEntries.push(...resolved);
       }
       const enrichedByRef = new Map(enrichedEntries);
-      for (const parsed of parsedItems) await this.store.upsertExternalConversation({ adminId, accountId, ...(enrichedByRef.get(parsed.externalConversationRef) ?? parsed) });
+      const account = await this.store.getAccount(adminId, accountId);
+      let remoteRoleLookupsRemaining = 16;
+      for (const parsed of parsedItems) {
+        const merged = enrichedByRef.get(parsed.externalConversationRef) ?? parsed;
+        const existing = await this.store.findConversationByExternalRef(adminId, accountId, merged.externalConversationRef);
+        const effectiveItemRef = merged.itemRef ?? existing?.itemRef;
+        const needsResolution = !isStoredTradeRoleFresh(existing, effectiveItemRef)
+          || Boolean(merged.itemSellerRef && normalizeTradeIdentity(merged.itemSellerRef) !== normalizeTradeIdentity(existing?.itemSellerRef));
+        const willCallRemote = needsResolution && this.tradeRoleResolver.needsRemoteLookup(accountId, effectiveItemRef);
+        const allowRemote = !willCallRemote || remoteRoleLookupsRemaining > 0;
+        if (willCallRemote && allowRemote) remoteRoleLookupsRemaining -= 1;
+        const resolvedRole = await this.tradeRoleResolver.resolve({
+          adminId,
+          accountId,
+          account,
+          conversation: existing,
+          peerRef: merged.buyerRef,
+          itemRef: effectiveItemRef,
+          explicitItemSellerRef: merged.itemSellerRef,
+          extraSelfUserIds: client.selfUserIds,
+          allowRemoteLookup: allowRemote,
+        });
+        await this.store.upsertExternalConversation({
+          adminId,
+          accountId,
+          ...merged,
+          tradeRole: resolvedRole.tradeRole,
+          tradeRoleSource: resolvedRole.tradeRoleSource,
+          tradeRoleItemRef: resolvedRole.tradeRoleItemRef,
+          itemSellerRef: resolvedRole.itemSellerRef,
+          tradeRoleVerifiedAt: resolvedRole.tradeRoleVerifiedAt,
+        });
+      }
       hasMore = Boolean(page.hasMore);
       nextCursor = numeric(page.nextCursor);
       if (!hasMore || nextCursor === undefined || nextCursor === cursor) break;
@@ -176,9 +231,9 @@ export class XianyuImService {
     return this.withSendLock(accountId, conversationId, () => this.sendExternalTextLocked(adminId, accountId, conversationId, text, requestId, traceId));
   }
 
-  async sendAutoReplyText(adminId: string, accountId: string, conversationId: string, text: string, requestId: string, traceId: string): Promise<{ externalMessageRef?: string }> {
-    if (this.ownerClient) return this.ownerClient.call('sendAutoReplyText', [adminId, accountId, conversationId, text, requestId, traceId]);
-    return this.withSendLock(accountId, conversationId, () => this.sendExternalTextLocked(adminId, accountId, conversationId, text, requestId, traceId, true));
+  async sendAutoReplyText(adminId: string, accountId: string, conversationId: string, text: string, requestId: string, traceId: string, inboundMessageId?: string): Promise<{ externalMessageRef?: string }> {
+    if (this.ownerClient) return this.ownerClient.call('sendAutoReplyText', [adminId, accountId, conversationId, text, requestId, traceId, inboundMessageId]);
+    return this.withSendLock(accountId, conversationId, () => this.sendExternalTextLocked(adminId, accountId, conversationId, text, requestId, traceId, true, inboundMessageId));
   }
 
   private async withSendLock<T>(accountId: string, conversationId: string, work: () => Promise<T>): Promise<T> {
@@ -192,21 +247,38 @@ export class XianyuImService {
     }
   }
 
-  private async sendExternalTextLocked(adminId: string, accountId: string, conversationId: string, text: string, requestId: string, traceId: string, autoReply = false): Promise<{ externalMessageRef?: string }> {
+  private async sendExternalTextLocked(adminId: string, accountId: string, conversationId: string, text: string, requestId: string, traceId: string, autoReply = false, inboundMessageId?: string): Promise<{ externalMessageRef?: string }> {
     const normalizedText = text.trim();
     if (!normalizedText) throw new ServiceError(422, 'VALIDATION_FAILED', 'text is required');
-    const conversation = await prepareImSend(() => this.getConversation(adminId, accountId, conversationId));
+    let conversation = await prepareImSend(() => this.getConversation(adminId, accountId, conversationId));
     const externalRef = conversation.externalConversationRef;
     if (!externalRef) throw new XianyuImSendNotStartedError(new ServiceError(409, 'EXTERNAL_CONVERSATION_MISSING', 'conversation is not linked to xianyu'));
     let client = await prepareImSend(() => this.ensureClient(adminId, accountId));
-    const beforeSend = autoReply ? () => {
+    if (autoReply) {
+      conversation = await prepareImSend(() => this.getConversation(adminId, accountId, conversationId));
+    }
+    const beforeWrite = autoReply ? () => {
       try { assertXianyuSystemUserPoolReady(); } catch { throw new ServiceError(503, 'SYSTEM_USERS_CONFIG_UNAVAILABLE', 'System user configuration unavailable'); }
       if (isXianyuSystemUser(conversation.buyerRef)) throw new ServiceError(409, XIANYU_SYSTEM_USER_IGNORED, 'AI replies to system users are disabled');
+      const roleGate = evaluateSellerAutoReplyRoleGate(conversation);
+      if (!roleGate.allowed) {
+        throw new ServiceError(
+          409,
+          roleGate.code ?? CONVERSATION_ROLE_UNVERIFIED,
+          roleGate.code === CONVERSATION_BUYER_ROLE_IGNORED
+            ? 'AI seller replies to buying conversations are disabled'
+            : 'AI seller replies require a verified seller conversation role',
+        );
+      }
+    } : undefined;
+    const beforeSend = autoReply ? async () => {
+      beforeWrite?.();
+      await this.autoReplySendGate?.({ adminId, accountId, conversationId, inboundMessageId });
     } : undefined;
     const startedAt = new Date().toISOString();
     let sent: { externalMessageRef?: string };
     try {
-      sent = await this.withAccountFailure(adminId, accountId, () => { beforeSend?.(); return client.sendText(externalRef, conversation.buyerRef, normalizedText, requestId, beforeSend); });
+      sent = await this.withAccountFailure(adminId, accountId, async () => { await beforeSend?.(); beforeWrite?.(); return client.sendText(externalRef, conversation.buyerRef, normalizedText, requestId, beforeSend, beforeWrite); });
     } catch (error) {
       if (isAmbiguousImSendError(error)) {
         const recovered = await this.reconcileOutboundSend(adminId, accountId, externalRef, { bodyType: 'text', content: normalizedText, startedAt });
@@ -219,7 +291,10 @@ export class XianyuImService {
       // Refresh once inside bootstrap: a cached token can survive a rejected
       // send, but a second token request can immediately issue another challenge.
       client = await this.ensureClient(adminId, accountId, { forceCredentialRefresh: isValidationTextSendError(error) });
-      sent = await this.withAccountFailure(adminId, accountId, () => { beforeSend?.(); return client.sendText(externalRef, conversation.buyerRef, normalizedText, requestId, beforeSend); });
+      if (autoReply) {
+        conversation = await this.getConversation(adminId, accountId, conversationId);
+      }
+      sent = await this.withAccountFailure(adminId, accountId, async () => { await beforeSend?.(); beforeWrite?.(); return client.sendText(externalRef, conversation.buyerRef, normalizedText, requestId, beforeSend, beforeWrite); });
     }
     if (!sent.externalMessageRef) {
       const recovered = await this.reconcileOutboundSend(adminId, accountId, externalRef, { bodyType: 'text', content: normalizedText, startedAt });
@@ -522,13 +597,36 @@ export class XianyuImService {
     let queued = 0;
     for (const conversation of conversations.items) {
       if (!conversation.externalConversationRef) continue;
-      const local = await this.store.listMessages(adminId, conversation.id, { limit: 1 });
+      let activeConversation = await this.resolveAndPersistConversationTradeRole(adminId, accountId, conversation, {
+        extraSelfUserIds: client.selfUserIds,
+      });
+      const local = await this.store.listMessages(adminId, conversation.id, { limit: 20 });
       const latestLocalCreatedAt = local.items[local.items.length - 1]?.createdAt;
+      let latestOutboundAt = local.items
+        .filter((message) => message.direction === 'outbound')
+        .map((message) => message.createdAt)
+        .sort()
+        .at(-1);
+      const latestKnownAt = [latestLocalCreatedAt, activeConversation.lastMessageAt].filter((value): value is string => Boolean(value)).sort().at(-1);
       const page = await this.withAccountFailure(adminId, accountId, () => client.listMessages(conversation.externalConversationRef!, undefined, messageLimit), 'im_read');
       const models = Array.isArray(page.userMessageModels) ? page.userMessageModels : [];
+      const recoveryCandidates: Array<{
+        parsed: NonNullable<ReturnType<typeof normalizeHistoryMessage>>;
+        classified: { bodyType: 'text' | 'image' | 'system'; riskFlags?: string[] };
+        inboundMessageId: string;
+        conversationSnapshot: ConversationRecord;
+      }> = [];
       for (const item of [...models].reverse()) {
         const parsed = normalizeHistoryMessage(item, client.selfUserIds);
         if (!parsed) continue;
+        const isCurrentOrNewer = !latestKnownAt || parsed.createdAt >= latestKnownAt;
+        if (isCurrentOrNewer && ((parsed.itemRef && (parsed.itemRef !== activeConversation.itemRef || parsed.itemRef !== activeConversation.tradeRoleItemRef)) || parsed.itemSellerRef)) {
+          activeConversation = await this.resolveAndPersistConversationTradeRole(adminId, accountId, activeConversation, {
+            itemRef: parsed.itemRef,
+            explicitItemSellerRef: parsed.itemSellerRef,
+            extraSelfUserIds: client.selfUserIds,
+          });
+        }
         const classified = await this.classifySystemCandidate(adminId, accountId, conversation.id, parsed);
         const importedMessage = await this.messages.importExternalMessage({
           adminId,
@@ -546,21 +644,59 @@ export class XianyuImService {
           traceId: `xianyu:recovery:${parsed.externalMessageRef}`,
         });
         if (importedMessage.created) imported += 1;
+        if (parsed.direction === 'outbound' && (!latestOutboundAt || parsed.createdAt > latestOutboundAt)) {
+          latestOutboundAt = parsed.createdAt;
+        }
         if (parsed.direction === 'inbound' && parsed.platformSystemMessage && parseXianyuSystemMessageKind(parsed.bodyText) === 'paid_waiting_shipment' && this.refreshOrdersForTrustedOrderEvent) {
-          await this.refreshOrdersForTrustedOrderEvent({ adminId, accountId, event: {
-            accountId, externalConversationRef: conversation.externalConversationRef, externalMessageRef: parsed.externalMessageRef,
-            senderRef: parsed.senderRef ?? conversation.buyerRef, itemRef: parsed.itemRef ?? conversation.itemRef,
-            direction: 'inbound', bodyType: 'system', bodyText: parsed.bodyText, platformSystemMessage: true,
-            occurredAt: parsed.createdAt, raw: record(item),
-          } });
+          const paidEventRole = !isCurrentOrNewer && parsed.itemRef && parsed.itemRef !== activeConversation.tradeRoleItemRef
+            ? (await this.tradeRoleResolver.resolve({
+                adminId,
+                accountId,
+                conversation: activeConversation,
+                peerRef: activeConversation.buyerRef,
+                itemRef: parsed.itemRef,
+                explicitItemSellerRef: parsed.itemSellerRef,
+                extraSelfUserIds: client.selfUserIds,
+              })).tradeRole
+            : activeConversation.tradeRole;
+          if (paidEventRole !== 'buyer') {
+            await this.refreshOrdersForTrustedOrderEvent({ adminId, accountId, event: {
+              accountId, externalConversationRef: conversation.externalConversationRef, externalMessageRef: parsed.externalMessageRef,
+              senderRef: parsed.senderRef ?? conversation.buyerRef, itemRef: parsed.itemRef ?? conversation.itemRef,
+              direction: 'inbound', bodyType: 'system', bodyText: parsed.bodyText, platformSystemMessage: true,
+              occurredAt: parsed.createdAt, raw: record(item),
+            } });
+          }
         }
         if (!this.autoReply || parsed.direction !== 'inbound' || !['text', 'image'].includes(classified.bodyType)) continue;
+        recoveryCandidates.push({
+          parsed,
+          classified,
+          inboundMessageId: importedMessage.message.messageId,
+          conversationSnapshot: activeConversation,
+        });
+      }
+      const recoveryNowMs = Date.now();
+      for (const candidate of recoveryCandidates) {
+        const { parsed, inboundMessageId, conversationSnapshot } = candidate;
+        if (!evaluateSellerAutoReplyRoleGate(conversationSnapshot, parsed.itemRef ?? conversationSnapshot.itemRef).allowed) continue;
         if (latestLocalCreatedAt && parsed.createdAt < latestLocalCreatedAt) continue;
+        // Skip historical messages or messages without a trusted platform
+        // timestamp, as well as buyer messages already followed by an outbound reply.
+        if (!evaluateInboundMessageRecency({
+          timestamp: parsed.createdAt,
+          riskFlags: parsed.riskFlags,
+          maxAgeMs: this.maxAutoReplyMessageAgeMs,
+          nowMs: recoveryNowMs,
+          requireTrustedTimestamp: true,
+        }).recent) continue;
+        if (latestOutboundAt && parsed.createdAt <= latestOutboundAt) continue;
+        if (!(await this.admitAutoReply(adminId, accountId, parsed.createdAt, parsed.itemRef ?? conversationSnapshot.itemRef))) continue;
         const inbox = await this.store.enqueueInboundInbox({
           adminId,
           accountId,
           conversationId: conversation.id,
-          inboundMessageId: importedMessage.message.messageId,
+          inboundMessageId,
           externalConversationRef: conversation.externalConversationRef,
           externalMessageRef: parsed.externalMessageRef,
           sourceEventId: `history:${parsed.externalMessageRef}`,
@@ -607,16 +743,31 @@ export class XianyuImService {
       for (const key of entries.keys()) if (matches(key)) entries.delete(key);
     }
     for (const key of this.identityCache.keys()) if (key.startsWith(`${accountId}:`)) this.identityCache.delete(key);
+    this.tradeRoleResolver.clearCache(accountId);
   }
 
   async resetClient(adminId: string, accountId: string): Promise<void> {
     if (this.ownerClient) return this.ownerClient.call('resetClient', [adminId, accountId]);
     const key = `${adminId}:${accountId}`;
+    this.clientResetEpoch.set(key, (this.clientResetEpoch.get(key) ?? 0) + 1);
+    const inFlight = this.clientInFlight.get(key);
+    this.clientInFlight.delete(key);
     const client = this.clients.get(key);
-    if (!client) return;
     this.clients.delete(key);
     this.stopTransportHeartbeat(key);
-    await client.disconnect();
+    if (client) {
+      await (typeof client.dispose === 'function' ? client.dispose() : client.disconnect()).catch(() => undefined);
+    }
+    if (inFlight) {
+      const settled = await inFlight.catch(() => undefined);
+      if (settled && settled !== client) {
+        await (typeof settled.dispose === 'function' ? settled.dispose() : settled.disconnect()).catch(() => undefined);
+      }
+      const leaked = this.clients.get(key);
+      if (leaked && leaked === settled) {
+        this.clients.delete(key);
+      }
+    }
   }
 
   private async getConversation(adminId: string, accountId: string, conversationId: string): Promise<ConversationRecord> {
@@ -643,14 +794,15 @@ export class XianyuImService {
         await this.markAccountFailure(adminId, accountId, error, 'im_listener');
         if (this.clients.get(key) === existing) this.clients.delete(key);
         // Existing clients can schedule their own reconnect timer before
-        // connect() rejects. Stop that timer before dropping the reference;
-        // otherwise every retry can launch another verification browser.
-        await existing.disconnect().catch(() => undefined);
+        // connect() rejects. Permanently retire that client before dropping
+        // the reference so it can never resurrect on a stale transport.
+        await (typeof existing.dispose === 'function' ? existing.dispose() : existing.disconnect()).catch(() => undefined);
       }
     }
     const inFlight = this.clientInFlight.get(key);
     if (inFlight) return inFlight;
 
+    const resetEpoch = this.clientResetEpoch.get(key) ?? 0;
     const connectPromise = (async () => {
       try {
         const account = await this.store.getAccount(adminId, accountId);
@@ -669,9 +821,16 @@ export class XianyuImService {
         let verificationSessionId = this.credentialVerificationSessions.get(credential);
         credential = structuredClone(credential);
         let connectionAttemptStartedAt = new Date().toISOString();
+        const proxyTransport = this.accountProxy
+          ? await this.accountProxy.getWebSocketFactoryForAccount(adminId, accountId)
+          : undefined;
         const client = this.imClientFactory({
           accountId,
           credential: toImCredential(credential),
+          ...(proxyTransport?.resolved.mode === 'proxy' ? {
+            fetch: proxyTransport.fetch,
+            webSocketFactory: proxyTransport.webSocketFactory as XianyuImClientOptions['webSocketFactory'],
+          } : {}),
           selfUserIds: [account.sellerRef, account.platformUserId].filter((value): value is string => Boolean(value)),
           refreshCredential: async () => {
             const current = await this.store.getCredential(adminId, accountId);
@@ -695,6 +854,9 @@ export class XianyuImService {
               const generationNow = await this.store.getCredential(adminId, accountId);
               if (generationNow?.generation !== generation || generationNow?.status !== 'active') return;
               if (status === 'connected' && !client.connected) return;
+              if (status === 'connected' && proxyTransport?.resolved.mode === 'proxy') {
+                void this.accountProxy?.recordRuntimeTransportOutcome({ adminId, accountId, ok: true });
+              }
               if (status === 'connecting' || status === 'reconnecting') connectionAttemptStartedAt = new Date().toISOString();
               const transport = status === 'connected' ? 'connecting' : status === 'connecting' || status === 'reconnecting' ? 'connecting' : status === 'failed' ? 'failed' : 'disconnected';
               this.stopTransportHeartbeat(key);
@@ -744,12 +906,16 @@ export class XianyuImService {
         try { await client.connect(); } catch (error) {
           if (verificationSessionId) await this.verificationBrowser?.failSession?.(verificationSessionId, 'VERIFICATION_IM_REGISTRATION_FAILED');
           if (this.clients.get(key) === client) this.clients.delete(key);
-          // A failed bootstrap can schedule the client's internal reconnect
-          // timer before surfacing the original error. Stop that client here
-          // so a validation challenge cannot spawn orphan browser windows in
-          // the background after the request has already failed.
-          await client.disconnect().catch(() => undefined);
+          await (typeof client.dispose === 'function' ? client.dispose() : client.disconnect()).catch(() => undefined);
           throw error;
+        }
+        if ((this.clientResetEpoch.get(key) ?? 0) !== resetEpoch || this.deletedAccounts.has(accountId) || this.closed) {
+          await (typeof client.dispose === 'function' ? client.dispose() : client.disconnect()).catch(() => undefined);
+          throw new ServiceError(409, 'XIANYU_IM_CLIENT_RESET', 'IM 连接已重置，正在使用最新代理配置重连');
+        }
+        const superseded = this.clients.get(key);
+        if (superseded && superseded !== client) {
+          await (typeof superseded.dispose === 'function' ? superseded.dispose() : superseded.disconnect()).catch(() => undefined);
         }
         this.clients.set(key, client);
         return client;
@@ -1007,7 +1173,20 @@ export class XianyuImService {
       const code = error instanceof ServiceError ? error.code : (error as { code?: unknown } | null)?.code;
       const normalizedCode = typeof code === 'string' ? code : error instanceof Error ? error.message : String(error);
       // Local credential/policy fences provide no evidence of platform session failure.
-      if (normalizedCode === 'XIANYU_VERIFICATION_CREDENTIAL_CHANGED' || normalizedCode === XIANYU_SYSTEM_USER_IGNORED || normalizedCode === 'SYSTEM_USERS_CONFIG_UNAVAILABLE') return;
+      if (
+        normalizedCode === 'XIANYU_VERIFICATION_CREDENTIAL_CHANGED'
+        || normalizedCode === XIANYU_SYSTEM_USER_IGNORED
+        || normalizedCode === 'SYSTEM_USERS_CONFIG_UNAVAILABLE'
+        || normalizedCode === CONVERSATION_BUYER_ROLE_IGNORED
+        || normalizedCode === CONVERSATION_ROLE_UNVERIFIED
+        || normalizedCode === HISTORICAL_MESSAGE_IGNORED
+        || normalizedCode === 'AUTO_REPLY_DISABLED'
+        || normalizedCode === 'PRODUCT_AUTO_REPLY_DISABLED'
+        || normalizedCode === 'PRODUCT_AUTO_REPLY_BEFORE_ENABLE'
+      ) return;
+      if (isAccountProxyError(error)) {
+        void this.accountProxy?.recordRuntimeTransportOutcome({ adminId, accountId, ok: false, errorCode: error.code, errorMessage: error.message });
+      }
       const classification = classifyXianyuFailure({ errorCode: normalizedCode });
       if (classification.kind === 'verification_required') {
         await this.store.recordAccountRisk({ adminId, accountId, code: normalizedCode.slice(0, 120), source, expectedGeneration });
@@ -1148,8 +1327,19 @@ export class XianyuImService {
       ...(client?.selfUserIds ?? []),
     ].filter((value): value is string => Boolean(value));
     let effectiveEvent = reconcileMessageDirection(event, selfUserIds, conversation?.buyerRef);
+    const effectiveItemRef = effectiveEvent.itemRef ?? conversation?.itemRef;
+    const preResolvedRole = await this.tradeRoleResolver.resolve({
+      adminId,
+      accountId: effectiveEvent.accountId,
+      account,
+      conversation,
+      peerRef: conversation?.buyerRef ?? effectiveEvent.senderRef,
+      itemRef: effectiveItemRef,
+      explicitItemSellerRef: effectiveEvent.itemSellerRef,
+      extraSelfUserIds: selfUserIds,
+    });
     const trustedOrderEventKind = trustedOrderRefreshKind(effectiveEvent);
-    if (trustedOrderEventKind && this.refreshOrdersForTrustedOrderEvent) {
+    if (trustedOrderEventKind && preResolvedRole.tradeRole !== 'buyer' && this.refreshOrdersForTrustedOrderEvent) {
       await this.refreshOrdersForTrustedOrderEvent({ adminId, accountId: event.accountId, event: effectiveEvent });
     }
     const classified = await this.classifySystemCandidate(adminId, event.accountId, conversation?.id, effectiveEvent);
@@ -1175,6 +1365,11 @@ export class XianyuImService {
         itemRef: effectiveEvent.itemRef,
         itemTitle: effectiveEvent.itemTitle,
         itemImageUrl: effectiveEvent.itemImageUrl,
+        tradeRole: preResolvedRole.tradeRole,
+        tradeRoleSource: preResolvedRole.tradeRoleSource,
+        tradeRoleItemRef: preResolvedRole.tradeRoleItemRef,
+        itemSellerRef: preResolvedRole.itemSellerRef,
+        tradeRoleVerifiedAt: preResolvedRole.tradeRoleVerifiedAt,
         unreadCount: 0,
         lastMessagePreview: effectiveEvent.bodyText,
         lastMessageAt: effectiveEvent.occurredAt,
@@ -1193,7 +1388,41 @@ export class XianyuImService {
         itemRef: effectiveEvent.itemRef,
         itemTitle: effectiveEvent.itemTitle,
         itemImageUrl: effectiveEvent.itemImageUrl,
+        tradeRole: preResolvedRole.tradeRole,
+        tradeRoleSource: preResolvedRole.tradeRoleSource,
+        tradeRoleItemRef: preResolvedRole.tradeRoleItemRef,
+        itemSellerRef: preResolvedRole.itemSellerRef,
+        tradeRoleVerifiedAt: preResolvedRole.tradeRoleVerifiedAt,
       });
+    } else if (conversation && effectiveEvent.direction === 'outbound' && hasOutboundItemMetadataPatch(conversation, effectiveEvent)) {
+      // An outbound message can initiate a buying inquiry on a different item
+      // inside an existing thread with the same peer. Keep conversation.itemRef
+      // synchronized with tradeRoleItemRef without overwriting peer identity
+      // with our own outbound senderRef/senderName.
+      conversation = await this.store.upsertExternalConversation({
+        adminId,
+        accountId: effectiveEvent.accountId,
+        externalConversationRef: effectiveEvent.externalConversationRef,
+        buyerRef: conversation.buyerRef,
+        itemRef: effectiveEvent.itemRef,
+        itemTitle: effectiveEvent.itemTitle,
+        itemImageUrl: effectiveEvent.itemImageUrl,
+        tradeRole: preResolvedRole.tradeRole,
+        tradeRoleSource: preResolvedRole.tradeRoleSource,
+        tradeRoleItemRef: preResolvedRole.tradeRoleItemRef,
+        itemSellerRef: preResolvedRole.itemSellerRef,
+        tradeRoleVerifiedAt: preResolvedRole.tradeRoleVerifiedAt,
+      });
+    } else if (conversation && needsTradeRolePersist(conversation, preResolvedRole)) {
+      conversation = (await this.store.updateConversationTradeRole({
+        adminId,
+        conversationId: conversation.id,
+        tradeRole: preResolvedRole.tradeRole,
+        tradeRoleSource: preResolvedRole.tradeRoleSource,
+        tradeRoleItemRef: preResolvedRole.tradeRoleItemRef,
+        itemSellerRef: preResolvedRole.itemSellerRef,
+        tradeRoleVerifiedAt: preResolvedRole.tradeRoleVerifiedAt,
+      })) ?? conversation;
     }
     if (!conversation) return { created: false };
     const imported = await this.messages.importExternalMessage({
@@ -1211,8 +1440,24 @@ export class XianyuImService {
       createdAt: effectiveEvent.occurredAt,
       traceId: `xianyu:push:${effectiveEvent.externalMessageRef}`,
     });
-    const automation = this.productAutomation ? await this.productAutomation.onImEvent(adminId, effectiveEvent) : undefined;
+    const automation = this.productAutomation && conversation.tradeRole !== 'buyer' ? await this.productAutomation.onImEvent(adminId, effectiveEvent) : undefined;
     if (effectiveEvent.direction !== 'inbound' || !['text', 'image'].includes(effectiveEvent.bodyType) || !this.autoReply) return { created: imported.created, ...(automation ? { automation } : {}) };
+    // Never enqueue or trigger seller auto-reply when the current account is
+    // confirmed to be the buyer in this conversation, or when the inbound
+    // message is historical rather than recently generated.
+    if (conversation.tradeRole === 'buyer') {
+      return { created: imported.created, ...(automation ? { automation } : {}) };
+    }
+    if (!evaluateInboundMessageRecency({
+      timestamp: effectiveEvent.occurredAt,
+      riskFlags: effectiveEvent.riskFlags,
+      maxAgeMs: this.maxAutoReplyMessageAgeMs,
+    }).recent) {
+      return { created: imported.created, ...(automation ? { automation } : {}) };
+    }
+    if (!(await this.admitAutoReply(adminId, effectiveEvent.accountId, effectiveEvent.occurredAt, effectiveEvent.itemRef ?? conversation.itemRef))) {
+      return { created: imported.created, ...(automation ? { automation } : {}) };
+    }
     if (options.deferAutoReply) {
       await this.store.enqueueInboundInbox({ adminId, accountId: effectiveEvent.accountId, conversationId: conversation.id, inboundMessageId: imported.message.messageId, externalConversationRef: effectiveEvent.externalConversationRef, externalMessageRef: effectiveEvent.externalMessageRef, sourceEventId: effectiveEvent.sourceEventId ?? effectiveEvent.externalMessageRef, sourceSequence: effectiveEvent.sourceSequence });
       return { created: imported.created, ...(automation ? { automation } : {}) };
@@ -1221,13 +1466,70 @@ export class XianyuImService {
     return { created: imported.created, autoReply, ...(automation ? { automation } : {}) };
   }
 
+  private async admitAutoReply(adminId: string, accountId: string, messageAt: string, itemRef?: string): Promise<boolean> {
+    if (!this.autoReplyEnqueueGate) return true;
+    try {
+      return await this.autoReplyEnqueueGate({ adminId, accountId, messageAt, itemRef });
+    } catch (error) {
+      console.warn(JSON.stringify({ component: 'xianyu-im', event: 'auto_reply_enqueue_gate_failed', accountId, errorCode: error instanceof Error ? error.message : 'AUTO_REPLY_ENQUEUE_GATE_FAILED' }));
+      return false;
+    }
+  }
+
   async processInboundInbox(record: InboundInboxRecord): Promise<AutoReplyProcessResult | undefined> {
     if (!this.autoReply) return undefined;
-    const conversation = await this.store.getConversation(record.adminId, record.conversationId);
+    let conversation = await this.store.getConversation(record.adminId, record.conversationId);
     if (!conversation) throw new Error('CONVERSATION_NOT_FOUND');
+    conversation = await this.resolveAndPersistConversationTradeRole(record.adminId, record.accountId, conversation);
     const inbound = await this.store.findMessageByExternalRef(record.adminId, record.conversationId, record.externalMessageRef);
     if (!inbound) throw new Error('INBOUND_MESSAGE_NOT_FOUND');
     return this.autoReply.processInbound({ adminId: record.adminId, conversationId: record.conversationId, inboundMessageId: inbound.id, senderName: conversation.buyerDisplayName, requestId: `xianyu:auto-reply:${record.externalMessageRef}`, traceId: `xianyu:auto-reply:${record.externalMessageRef}`, sourceEventId: record.sourceEventId ?? record.externalMessageRef, sourceSequence: record.sourceSequence });
+  }
+
+  private async resolveAndPersistConversationTradeRole(
+    adminId: string,
+    accountId: string,
+    conversation: ConversationRecord,
+    options: { itemRef?: string; explicitItemSellerRef?: string; extraSelfUserIds?: readonly string[]; allowRemoteLookup?: boolean } = {},
+  ): Promise<ConversationRecord> {
+    const resolved = await this.tradeRoleResolver.resolve({
+      adminId,
+      accountId,
+      conversation,
+      peerRef: conversation.buyerRef,
+      itemRef: options.itemRef ?? conversation.itemRef,
+      explicitItemSellerRef: options.explicitItemSellerRef,
+      extraSelfUserIds: options.extraSelfUserIds,
+      allowRemoteLookup: options.allowRemoteLookup,
+    });
+    const itemRefChanged = Boolean(options.itemRef && options.itemRef !== conversation.itemRef && conversation.externalConversationRef);
+    if (itemRefChanged) {
+      return this.store.upsertExternalConversation({
+        adminId,
+        accountId,
+        externalConversationRef: conversation.externalConversationRef!,
+        buyerRef: conversation.buyerRef,
+        itemRef: options.itemRef,
+        tradeRole: resolved.tradeRole,
+        tradeRoleSource: resolved.tradeRoleSource,
+        tradeRoleItemRef: resolved.tradeRoleItemRef,
+        itemSellerRef: resolved.itemSellerRef,
+        tradeRoleVerifiedAt: resolved.tradeRoleVerifiedAt,
+      });
+    }
+    if (needsTradeRolePersist(conversation, resolved)) {
+      const updated = await this.store.updateConversationTradeRole({
+        adminId,
+        conversationId: conversation.id,
+        tradeRole: resolved.tradeRole,
+        tradeRoleSource: resolved.tradeRoleSource,
+        tradeRoleItemRef: resolved.tradeRoleItemRef,
+        itemSellerRef: resolved.itemSellerRef,
+        tradeRoleVerifiedAt: resolved.tradeRoleVerifiedAt,
+      });
+      if (updated) return updated;
+    }
+    return conversation;
   }
 
   private async classifySystemCandidate(
@@ -1298,16 +1600,29 @@ function isReadReceiptEvent(event: XianyuImMessageEvent | XianyuImReadReceiptEve
 
 function hasConversationMetadataPatch(conversation: ConversationRecord, event: XianyuImMessageEvent): boolean {
   return (!conversation.buyerDisplayName && Boolean(event.senderName))
-    || (!conversation.itemRef && Boolean(event.itemRef))
+    || Boolean(event.itemRef && event.itemRef !== conversation.itemRef)
     || (!conversation.itemTitle && Boolean(event.itemTitle))
     || (!conversation.itemImageUrl && Boolean(event.itemImageUrl));
+}
+
+function hasOutboundItemMetadataPatch(conversation: ConversationRecord, event: XianyuImMessageEvent): boolean {
+  return Boolean(event.itemRef && event.itemRef !== conversation.itemRef)
+    || (!conversation.itemTitle && Boolean(event.itemTitle))
+    || (!conversation.itemImageUrl && Boolean(event.itemImageUrl));
+}
+
+function needsTradeRolePersist(conversation: ConversationRecord, resolved: TradeRoleResolution): boolean {
+  return conversation.tradeRole !== resolved.tradeRole
+    || conversation.tradeRoleSource !== resolved.tradeRoleSource
+    || conversation.tradeRoleItemRef !== resolved.tradeRoleItemRef
+    || conversation.itemSellerRef !== resolved.itemSellerRef;
 }
 
 function toImCredential(credential: CredentialRecord): XianyuImCredential {
   return { cookieHeader: credential.cookieHeader ?? '', accessToken: credential.accessToken, deviceId: credential.deviceId,...(credential.metadata?.loginMethod==='password_http'&&credential.metadata.loginUserAgent?{userAgent:credential.metadata.loginUserAgent}:{}) };
 }
 
-function normalizeConversation(value: unknown, myId: string | readonly string[]): { externalConversationRef: string; buyerRef: string; buyerDisplayName?: string; buyerAvatarUrl?: string; itemRef?: string; itemTitle?: string; itemImageUrl?: string; unreadCount?: number; lastMessagePreview?: string; lastMessageAt?: string } | undefined {
+function normalizeConversation(value: unknown, myId: string | readonly string[]): { externalConversationRef: string; buyerRef: string; buyerDisplayName?: string; buyerAvatarUrl?: string; itemRef?: string; itemTitle?: string; itemImageUrl?: string; itemSellerRef?: string; unreadCount?: number; lastMessagePreview?: string; lastMessageAt?: string } | undefined {
   const wrapper = record(value);
   const conv = record(wrapper.singleChatUserConversation ?? wrapper);
   const single = record(conv.singleChatConversation ?? conv);
@@ -1363,11 +1678,12 @@ function normalizeConversation(value: unknown, myId: string | readonly string[])
     ?? parseQueryParam(reminderUrl, 'buyerNick');
   const buyerAvatarUrl = normalizeAssetUrl(firstString(identitySources, ['peerAvatar', 'peerUserAvatar', 'buyerAvatar', 'buyerHeadPic', 'avatarUrl', 'peerHeadPic', 'headPic', 'headPicUrl', 'logo', 'avatar', 'userAvatar', 'profilePic', 'headPortrait', 'iconUrl']));
   const itemImageUrl = normalizeAssetUrl(firstString(identitySources, ['itemMainPic', 'itemImage', 'itemImageUrl', 'mainPic', 'itemPic', 'itemCover']));
+  const itemSellerRef = normalizeTradeIdentity(firstString(identitySources, ['itemOwnerId', 'itemSellerId', 'sellerUserId', 'sellerId', 'auctionOwnerId']) ?? parseQueryParam(reminderUrl, 'sellerId') ?? parseQueryParam(reminderUrl, 'itemOwnerId'));
   const timestamp = normalizeTimestamp(last.createAt ?? conv.modifyTime);
-  return { externalConversationRef, buyerRef, buyerDisplayName, buyerAvatarUrl, itemRef, itemTitle, itemImageUrl, unreadCount: numberValue(conv.redPoint), lastMessagePreview: preview, lastMessageAt: timestamp };
+  return { externalConversationRef, buyerRef, buyerDisplayName, buyerAvatarUrl, itemRef, itemTitle, itemImageUrl, ...(itemSellerRef ? { itemSellerRef } : {}), unreadCount: numberValue(conv.redPoint), lastMessagePreview: preview, lastMessageAt: timestamp };
 }
 
-function normalizeHistoryMessage(value: unknown, myId: string | readonly string[]): { externalMessageRef: string; externalMessageRefAliases?: string[]; senderRef?: string; itemRef?: string; direction: 'inbound' | 'outbound'; bodyType: 'text' | 'image' | 'system'; bodyText?: string; bodyRef?: string; platformSystemMessage?: boolean; riskFlags?: string[]; createdAt: string } | undefined {
+function normalizeHistoryMessage(value: unknown, myId: string | readonly string[]): { externalMessageRef: string; externalMessageRefAliases?: string[]; senderRef?: string; itemRef?: string; itemSellerRef?: string; direction: 'inbound' | 'outbound'; bodyType: 'text' | 'image' | 'system'; bodyText?: string; bodyRef?: string; platformSystemMessage?: boolean; riskFlags?: string[]; createdAt: string } | undefined {
   const model = record(value);
   const message = record(model.message ?? model);
   const extension = mergeRecords(record(model.extension), record(message.extension), parseJsonObject(record(model.extension).extJson), parseJsonObject(record(message.extension).extJson));
@@ -1388,12 +1704,15 @@ function normalizeHistoryMessage(value: unknown, myId: string | readonly string[
   const fallback = string(custom.summary ?? extension.reminderContent ?? extension.detailNotice);
   const bodyText = content.text ?? fallback;
   const bodyRef = content.images[0];
-  const itemRef = firstString([extension, message], ['itemId', 'itemID', 'itemRef']);
+  const reminderUrl = string(extension.reminderUrl);
+  const itemSources = [extension, message, record(extension.item), record(extension.itemInfo), record(message.item), record(message.itemInfo)];
+  const itemRef = firstString(itemSources, ['itemId', 'itemID', 'itemRef']) ?? parseQueryParam(reminderUrl, 'itemId');
+  const itemSellerRef = normalizeTradeIdentity(firstString(itemSources, ['itemOwnerId', 'itemSellerId', 'sellerUserId', 'sellerId', 'auctionOwnerId']) ?? parseQueryParam(reminderUrl, 'sellerId') ?? parseQueryParam(reminderUrl, 'itemOwnerId'));
   const platformSystemMessage = hasXianyuStructuredSystemMarker(model, message, extension, custom);
   const bodyType = isXianyuSystemUser(senderRef) ? 'system' : bodyRef ? 'image' : bodyText ? 'text' : 'system';
   const receivedAt = new Date().toISOString();
   const createdAt = normalizeTimestamp(message.createAt);
-  return { externalMessageRef, externalMessageRefAliases: externalMessageRefCandidates.filter((value) => value !== externalMessageRef), senderRef: senderRef || undefined, itemRef, direction, bodyType, bodyText, bodyRef, ...(platformSystemMessage ? { platformSystemMessage: true } : {}), riskFlags: createdAt ? undefined : ['source_timestamp_invalid'], createdAt: createdAt ?? receivedAt };
+  return { externalMessageRef, externalMessageRefAliases: externalMessageRefCandidates.filter((value) => value !== externalMessageRef), senderRef: senderRef || undefined, itemRef, ...(itemSellerRef ? { itemSellerRef } : {}), direction, bodyType, bodyText, bodyRef, ...(platformSystemMessage ? { platformSystemMessage: true } : {}), riskFlags: createdAt ? undefined : ['source_timestamp_invalid'], createdAt: createdAt ?? receivedAt };
 }
 
 export function matchRecentOutboundMessage(models: unknown, selfUserIds: readonly string[], expected: { bodyType: 'text' | 'image'; content: string; startedAt: string }): string | undefined {

@@ -5,6 +5,22 @@ import test from 'node:test';
 const workflow = await readFile(new URL('../.github/workflows/deploy-production.yml', import.meta.url), 'utf8');
 const deployScript = await readFile(new URL('./deploy-production.sh', import.meta.url), 'utf8');
 const apiDockerfile = await readFile(new URL('../apps/api/Dockerfile', import.meta.url), 'utf8');
+const gatewayDockerfile = await readFile(new URL('../apps/tailscale-gateway/Dockerfile', import.meta.url), 'utf8');
+
+test('网关从官方固定版本安装包构建并校验摘要，不依赖 GHCR 浮动标签', () => {
+  assert.doesNotMatch(gatewayDockerfile, /ghcr\.io|:latest/);
+  assert.match(gatewayDockerfile, /pkgs\.tailscale\.com\/stable\/tailscale_1\.104\.7_amd64\.tgz/);
+  assert.match(gatewayDockerfile, /e56693ff74a64f2591b7e819c280635a100aae1ddfb0ef058fcd052b7cd8d16c/);
+  assert.match(gatewayDockerfile, /COPY --from=tailscale-bin .*ca-certificates\.crt/);
+});
+
+test('镜像准备有超时和重试，且在停止旧服务之前完成', () => {
+  assert.match(deployScript, /source .*deploy-command\.sh/);
+  assert.match(deployScript, /deploy_prepare_command '构建网关和业务镜像'/);
+  assert.match(deployScript, /docker compose --progress plain/);
+  assert.ok(deployScript.indexOf("deploy_prepare_command '构建网关和业务镜像'") < deployScript.indexOf('stop -t 120 api worker'));
+  assert.match(deployScript, /curl --connect-timeout 5 --max-time 10/);
+});
 
 test('production workflow deploys every main push and supports manual runs', () => {
   assert.match(workflow, /push:\s*[\s\S]*branches:\s*[\s\S]*- main/);
@@ -47,8 +63,8 @@ test('production deploy migrates the existing volume before API and Worker start
   const migrationIndex = deployScript.indexOf('node scripts/migrate.mjs');
   const apiStartupIndex = deployScript.indexOf('up -d --force-recreate api worker');
   assert.ok(migrationIndex >= 0 && apiStartupIndex > migrationIndex);
-  assert.match(apiDockerfile, /COPY scripts\/migrate\.mjs \.\/scripts\/migrate\.mjs/);
-  assert.match(apiDockerfile, /COPY migrations \.\/migrations/);
+  assert.match(apiDockerfile, /COPY apps\/api\/scripts\/migrate\.mjs \.\/scripts\/migrate\.mjs/);
+  assert.match(apiDockerfile, /COPY apps\/api\/migrations \.\/migrations/);
 });
 
 test('production release clears historical deleted accounts before publishing the new UI', () => {
@@ -57,5 +73,5 @@ test('production release clears historical deleted accounts before publishing th
   assert.ok(purge < deployScript.indexOf('backend_validated=1', purge));
   assert.ok(purge < deployScript.indexOf('sudo rsync -a --delete apps/web/dist/'));
   assert.match(deployScript, /--all-deleted --apply --im-owner-url=http:\/\/127\.0\.0\.1:8080/);
-  assert.match(apiDockerfile, /COPY scripts\/purge-deleted-account\.mjs \.\/scripts\/purge-deleted-account\.mjs/);
+  assert.match(apiDockerfile, /COPY apps\/api\/scripts\/purge-deleted-account\.mjs \.\/scripts\/purge-deleted-account\.mjs/);
 });
